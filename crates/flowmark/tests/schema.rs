@@ -1,6 +1,8 @@
 //! Every rule of the schema (design §4, §4.5): one accepting case and the rejecting cases, each naming the rule
 //! it must be refused by (§19 E, F). The erDiagram cases are those of `tests/test_schema.py`, the reference.
 
+mod common;
+
 use flowmark::schema::{KeyKind, Place, Rule, Schema, Type, bucket};
 
 const BASE: &str = r#"erDiagram
@@ -269,13 +271,15 @@ fn design_document_examples_parse() {
     }
 }
 
-/// The real-data fixtures (§19 I): optional, run with `cargo test -- --ignored`.
+/// The real-data copies under `examples/` (§19 I): their schemas read. Optional, since the copies are private.
 #[test]
 #[ignore]
 fn real_fixture_schemas_parse() {
-    for p in ["../../examples/checklist/index.md", "../../examples/release/store/index.md"] {
-        let text = std::fs::read_to_string(p).unwrap();
-        Schema::from_index(&text).unwrap_or_else(|e| panic!("{p}: {e}"));
+    let stores = common::example_stores();
+    assert!(!stores.is_empty(), "no store under examples/");
+    for p in stores {
+        let text = std::fs::read_to_string(p.join("index.md")).unwrap();
+        Schema::from_index(&text).unwrap_or_else(|e| panic!("{p:?}: {e}"));
     }
 }
 

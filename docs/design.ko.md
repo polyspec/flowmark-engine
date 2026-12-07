@@ -511,7 +511,7 @@ store.migrate()?;
 
 워크스페이스는 순수 Rust이고 edition 2024, `rust-toolchain.toml`로 고정한 stable 툴체인(1.99.1)을 쓴다(§19 D). 1단계(스키마 파서)는 `crates/flowmark/src/schema.rs`에 있고, 시험은 `crates/flowmark/tests/schema.rs`다(`cargo test`, 실제 데이터 fixture는 `cargo test -- --ignored`). 파서(스키마, frontmatter 부분집합, 섹션)는 직접 쓴다. serde_yaml은 암묵적 타입 추론 때문에 쓰지 않는다.
 
-**황금 fixture**는 두 예제가 만든 레코드다. checklist 183개와 예제 B 11,142개(항목 4,396, 변경 6,745, 릴리스 1)이고, 모두 실제 데이터다. 센 방법: `find <저장소> -name '*.md' ! -name index.md | wc -l`. §19 I에 따라 이것은 선택 시험이고, 필수 시험은 중립 이름의 fixture를 쓴다.
+**황금 fixture**는 두 예제가 만든 레코드이고, 모두 실제 데이터의 사본이다. 예제 A는 flowmark의 checklist(183개)이고, 예제 B는 비공개 제품의 한 릴리스에 속한 checklist 항목, 변경 기록, 릴리스(11,142개: 항목 4,396, 변경 6,745, 릴리스 1)다. 센 방법: `find <저장소> -name '*.md' ! -name index.md | wc -l`. §19 I에 따라 이것은 선택 시험이고, 필수 시험은 중립 이름의 fixture를 쓴다.
 
 | 단계 | 내용 | 검증 |
 |---|---|---|
@@ -601,4 +601,4 @@ I. 공개되는 코드·문서·시험 데이터에는 특정 회사·서비스 
 **flowmark-engine에 미치는 것**
 - A: CLI와 MCP는 오류를 enum의 JSON 그대로 낸다. 사람용 출력은 실행 파일의 `locales/{ko,en}.json`이 만든다.
 - G: 실행 파일은 `flowmark` 하나다(`flowmark mcp` 포함, §8.1). 실행 파일을 얼굴마다 나눠도 권한 경계가 되지 않는다. 셸이 있는 요청자는 어느 실행 파일이든 실행할 수 있고, MCP로만 쓰는 요청자는 호스트 설정이 정한 argv를 바꿀 수 없기 때문이다(합의 중 keyvault가 확인하고 처음 주장을 철회했다).
-- I: `examples/`의 황금 데이터는 예제 B, flowmark의 실제 데이터 사본이라 프로젝트 이름이 들어 있다. **공개하지 않는다(사용자 결정, 2026-12-07).** `.gitignore`에 있어서 커밋되지 않고, 그것을 읽는 시험은 `--ignored` 선택 시험뿐이다. 필수 시험은 중립 이름의 fixture만 쓴다.
+- I: `examples/`의 황금 데이터는 비공개 실제 데이터의 사본이다. **저장소에 두지 않는다(사용자 결정, 2026-12-07).** 공개 여부와 상관없이, 엔진 저장소의 목적에 속하지 않기 때문이다. `.gitignore`에 있어서 커밋되지 않고, 그 데이터를 옮긴 도구도 데이터와 함께 `examples/tools/`에 있다. 그것을 읽는 시험은 `examples/` 아래의 저장소를 찾아 읽는 `--ignored` 선택 시험뿐이다. 필수 시험은 중립 이름의 fixture만 쓴다. 저장소의 문서와 시험에는 그 데이터의 이름과 식별자 대신 형식만 같은 중립 값을 쓴다.

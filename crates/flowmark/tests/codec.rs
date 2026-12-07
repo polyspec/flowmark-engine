@@ -234,23 +234,25 @@ proptest! {
     }
 }
 
-/// The real-data fixtures (§19 I): every record reads and writes back to the same bytes. Optional.
+/// The real-data copies under `examples/` (§19 I): every record reads and writes back to the same bytes. Optional,
+/// since the copies are private: `cargo test -- --ignored` where they are present.
 #[test]
 #[ignore]
 fn real_fixtures_round_trip() {
-    use std::path::Path;
-    let mut n = 0;
-    for store in ["../../examples/checklist", "../../examples/release/store"] {
-        let schema = Schema::from_index(&std::fs::read_to_string(Path::new(store).join("index.md")).unwrap()).unwrap();
+    let stores = common::example_stores();
+    assert!(!stores.is_empty(), "no store under examples/");
+    for store in stores {
+        let schema = Schema::from_index(&std::fs::read_to_string(store.join("index.md")).unwrap()).unwrap();
+        let mut n = 0;
         for e in &schema.entities {
-            let w = flowmark::fsio::walk(Path::new(store), e.file.folder()).unwrap();
+            let w = flowmark::fsio::walk(&store, e.file.folder()).unwrap();
             for (rel, _) in w.records {
-                let text = std::fs::read_to_string(Path::new(store).join(&rel)).unwrap();
+                let text = std::fs::read_to_string(store.join(&rel)).unwrap();
                 let f = record::parse(e, &text).unwrap_or_else(|m| panic!("{rel}: {m:?}"));
                 assert_eq!(record::emit(e, &f), text, "{rel}");
                 n += 1;
             }
         }
+        assert!(n > 0, "{store:?} holds no record");
     }
-    assert_eq!(n, 183 + 11_142);
 }
