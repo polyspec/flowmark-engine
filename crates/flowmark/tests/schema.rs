@@ -131,6 +131,15 @@ fn rejects_each_er_rule() {
         ("entity twice", twice, Rule::EntityTwice),
         ("quote inside a comment", body("        text a \"x \"y\" z\"\n", ""), Rule::Syntax),
         ("upper-case name", body("        text Name\n", ""), Rule::Syntax),
+        ("unique on a section", body("        text a UK \"section A\"\n", ""), Rule::UniquePlaced),
+        ("default not of its type", body("        int a \"optional, default x\"\n", ""), Rule::Default),
+        ("default not of its enum", body("        enum a \"one of x | y, default z\"\n", ""), Rule::Default),
+        (
+            "default reference",
+            body("        text b\n", "    item |o--o{ item : \"parent\"\n")
+                .replace("text b", "date b \"default 2026-02-30\""),
+            Rule::Default,
+        ),
     ];
     let mut wrong = Vec::new();
     for (name, text, rule) in &cases {

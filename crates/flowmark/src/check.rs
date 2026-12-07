@@ -1,0 +1,275 @@
+//! `check` (design §8, §4.5): read the whole store and report every problem; change nothing (K6).
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use serde_json::{Value as Json, json};
+
+use crate::error::Result;
+use crate::key;
+use crate::record;
+use crate::schema::{Place, Type};
+use crate::store::Store;
+use crate::value::{self, Value};
+
+/// GitHub's recommended largest number of entries in one directory (Repository limits).
+pub const FOLDER_WIDTH: usize = 3000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    pub code: &'static str,
+    pub path: String,
+    /// The field, the rule, the target: what the code needs to be understood.
+    pub detail: BTreeMap<&'static str, String>,
+}
+
+/// How the states were compared with git HEAD (§4.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Head {
+    Compared,
+    /// The store is not in a git work tree: no comparison was made.
+    NotGit,
+    /// The work tree has no commit yet.
+    NoHead,
+    /// The schema has no state diagram: nothing to compare.
+    NoMachine,
+}
+
+impl Head {
+    pub fn code(self) -> &'static str {
+        match self {
+            Head::Compared => "compared",
+            Head::NotGit => "not_git",
+            Head::NoHead => "no_head",
+            Head::NoMachine => "no_machine",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Report {
+    pub records: usize,
+    pub problems: Vec<Problem>,
+    pub head: Head,
+}
+
+impl Report {
+    pub fn to_json(&self) -> Json {
+        json!({
+            "records": self.records,
+            "head": self.head.code(),
+            "problems": self.problems.iter().map(|p| {
+                let mut o = serde_json::Map::new();
+                o.insert("code".into(), p.code.into());
+                o.insert("path".into(), p.path.clone().into());
+                for (k, v) in &p.detail {
+                    o.insert((*k).into(), v.clone().into());
+                }
+                Json::Object(o)
+            }).collect::<Vec<_>>(),
+        })
+    }
+}
+
+fn problem(code: &'static str, path: &str, detail: &[(&'static str, String)]) -> Problem {
+    Problem { code, path: path.to_string(), detail: detail.iter().cloned().collect() }
+}
+
+/// The files of `paths` at git HEAD, relative to the store root: `Ok(None)` when the store is not in a work tree
+/// or has no HEAD. One `git cat-file --batch` reads them all; its output ends when its input does.
+fn head_texts(root: &Path, paths: &[String]) -> std::result::Result<HashMap<String, String>, Head> {
+    let prefix = Command::new("git")
+        .args(["rev-parse", "--show-prefix"])
+        .current_dir(root)
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .ok_or(Head::NotGit)?;
+    let prefix = String::from_utf8_lossy(&prefix.stdout).trim().to_string();
+    let has_head = Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .current_dir(root)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !has_head {
+        return Err(Head::NoHead);
+    }
+    let mut child = Command::new("git")
+        .args(["cat-file", "--batch"])
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| Head::NotGit)?;
+    let mut stdin = child.stdin.take().ok_or(Head::NotGit)?;
+    let input: String = paths.iter().map(|p| format!("HEAD:{prefix}{p}\n")).collect();
+    // write from another thread: git answers while it reads, and a full pipe would stop both sides
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(input.as_bytes());
+    });
+    let mut out = Vec::new();
+    child.stdout.take().ok_or(Head::NotGit)?.read_to_end(&mut out).map_err(|_| Head::NotGit)?;
+    let _ = writer.join();
+    let _ = child.wait();
+    let mut texts = HashMap::new();
+    let mut pos = 0;
+    for p in paths {
+        let Some(nl) = out[pos..].iter().position(|&c| c == b'\n') else { break };
+        let header = String::from_utf8_lossy(&out[pos..pos + nl]).to_string();
+        pos += nl + 1;
+        let parts: Vec<&str> = header.split(' ').collect();
+        if let [_, "blob", size] = parts.as_slice()
+            && let Ok(n) = size.parse::<usize>()
+        {
+            let end = (pos + n).min(out.len());
+            texts.insert(p.clone(), String::from_utf8_lossy(&out[pos..end]).into_owned());
+            pos = end + 1;
+        }
+    }
+    Ok(texts)
+}
+
+impl Store {
+    /// Report every problem of the store (§8). Nothing is changed.
+    pub fn check(&self) -> Result<Report> {
+        self.not_migrating()?;
+        let mut problems = Vec::new();
+        let mut records = 0;
+        // every key of every entity, for references
+        let mut keys: HashMap<&str, HashMap<String, ()>> = HashMap::new();
+        let mut indexes = Vec::new();
+        for e in &self.schema.entities {
+            let ix = self.index(e)?;
+            keys.insert(e.name.as_str(), ix.entries.keys().map(|k| (k.clone(), ())).collect());
+            indexes.push((e, ix));
+        }
+        let mut machine_records: Vec<(String, &str, &str, String)> = Vec::new(); // (path, entity, field, state)
+        for (e, ix) in &indexes {
+            records += ix.entries.len();
+            for s in &ix.symlinks {
+                problems.push(problem("symlink", s, &[]));
+            }
+            for (k, p) in &ix.duplicates {
+                problems.push(problem("duplicate_key", p, &[("key", k.clone())]));
+            }
+            let mut lower: HashMap<String, &str> = HashMap::new();
+            let mut folders: HashMap<&str, usize> = HashMap::new();
+            let mut held: HashMap<(&str, String), &str> = HashMap::new();
+            for (k, entry) in &ix.entries {
+                let path = entry.path.as_str();
+                *folders.entry(path.rsplit_once('/').map_or("", |x| x.0)).or_default() += 1;
+                if let Err(rule) = key::check(e.key_kind, k) {
+                    problems.push(problem("key", path, &[("rule", rule.into())]));
+                }
+                if let Some(other) = lower.insert(k.to_ascii_lowercase(), path) {
+                    problems.push(problem("key_case", path, &[("other", other.into())]));
+                }
+                if e.file.path_of(k).as_deref() != Some(path) {
+                    problems.push(problem("misplaced", path, &[("expected", e.file.path_of(k).unwrap_or_default())]));
+                }
+                let text = match std::fs::read_to_string(self.root.join(path)) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        problems.push(problem("malformed", path, &[("rule", "utf8".into())]));
+                        continue;
+                    }
+                };
+                let fields = match record::parse(e, &text) {
+                    Ok(f) => f,
+                    Err(m) => {
+                        problems.push(problem(
+                            "malformed",
+                            path,
+                            &[("line", m.line.to_string()), ("col", m.col.to_string()), ("rule", m.rule.into())],
+                        ));
+                        continue;
+                    }
+                };
+                if record::emit(e, &fields) != text {
+                    problems.push(problem("not_standard_form", path, &[]));
+                }
+                for (field, rule) in value::validate(&self.schema, e, &fields) {
+                    problems.push(problem("invalid", path, &[("field", field), ("rule", rule.into())]));
+                }
+                for f in &e.fields {
+                    if let (Place::Section(_) | Place::Body, Some(Value::Str(t))) = (&f.place, fields.get(&f.name)) {
+                        for link in record::relative_links(t) {
+                            problems.push(problem("relative_link", path, &[("field", f.name.clone()), ("link", link)]));
+                        }
+                    }
+                    let vals: Vec<&Value> = match fields.get(&f.name) {
+                        Some(Value::List(v)) => v.iter().collect(),
+                        Some(v) => vec![v],
+                        None => vec![],
+                    };
+                    if let Type::Ref(target) = &f.ty {
+                        for v in &vals {
+                            let Value::Str(t) = v else { continue };
+                            if !keys.get(target.as_str()).is_some_and(|m| m.contains_key(t)) {
+                                problems.push(problem(
+                                    "dangling",
+                                    path,
+                                    &[("field", f.name.clone()), ("target", t.clone())],
+                                ));
+                            }
+                        }
+                    }
+                    if f.unique && f.place == Place::Front {
+                        for v in &vals {
+                            let v = value::emit_front(&f.ty, v);
+                            if let Some(other) = held.insert((f.name.as_str(), v.clone()), path) {
+                                problems.push(problem(
+                                    "unique",
+                                    path,
+                                    &[("field", f.name.clone()), ("value", v), ("other", other.into())],
+                                ));
+                            }
+                        }
+                    }
+                }
+                for m in self.schema.machines.iter().filter(|m| m.entity == e.name) {
+                    if let Some(Value::Str(s)) = fields.get(&m.field) {
+                        machine_records.push((path.to_string(), e.name.as_str(), m.field.as_str(), s.clone()));
+                    }
+                }
+            }
+            for (dir, n) in folders {
+                if n > FOLDER_WIDTH {
+                    problems.push(problem("folder_width", dir, &[("entries", n.to_string())]));
+                }
+            }
+        }
+        let head = if self.schema.machines.is_empty() {
+            Head::NoMachine
+        } else {
+            let paths: Vec<String> = machine_records.iter().map(|r| r.0.clone()).collect();
+            match head_texts(&self.root, &paths) {
+                Err(h) => h,
+                Ok(texts) => {
+                    for (path, entity, field, now) in &machine_records {
+                        let Some(old_text) = texts.get(path) else { continue }; // new since HEAD: not compared
+                        let Some(e) = self.schema.entity(entity) else { continue };
+                        let Ok(old) = record::parse(e, old_text) else { continue };
+                        let Some(Value::Str(was)) = old.get(*field) else { continue };
+                        let Some(m) = self.schema.machine(entity, field) else { continue };
+                        if was != now && !m.reachable(was).contains(now) {
+                            problems.push(problem(
+                                "unreachable_state",
+                                path,
+                                &[("field", (*field).to_string()), ("head", was.clone()), ("now", now.clone())],
+                            ));
+                        }
+                    }
+                    Head::Compared
+                }
+            }
+        };
+        Ok(Report { records, problems, head })
+    }
+}

@@ -1,0 +1,221 @@
+//! `flowmark`: the CLI and the MCP server (design §8.1). Both only turn their input into a call of `api::call`;
+//! every rule lives in the library.
+
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use flowmark::api::{self, OPERATIONS};
+use flowmark::index::Watch;
+use flowmark::{Error, Store};
+use serde_json::{Map, Value as Json, json};
+
+const USAGE: &str = "usage: flowmark [--store <dir>] <operation> …
+  schema
+  get <entity> <key>
+  list <entity> [--where <json>] [--order <field>] [--desc] [--offset <n>] [--limit <n>]
+  insert <entity> <fields-json> [--key <key>]
+  update <entity> <key> <patch-json> [--expected <json>]
+  delete <entity> <key> [--expected <json>]
+  next <entity> <key>
+  check
+  migrate [--plan]
+  mcp";
+
+fn usage(name: &str, rule: &'static str) -> Error {
+    Error::Argument { name: name.to_string(), rule }
+}
+
+fn parse_json(name: &str, text: &str) -> Result<Json, Error> {
+    serde_json::from_str(text).map_err(|_| usage(name, "json"))
+}
+
+/// The CLI's words turned into the operation's JSON arguments.
+fn cli_args(op: &str, pos: &[String], flags: &Map<String, Json>) -> Result<Json, Error> {
+    let positional: &[&str] = match op {
+        "schema" | "check" | "migrate" => &[],
+        "get" | "next" | "delete" => &["entity", "key"],
+        "list" => &["entity"],
+        "insert" => &["entity", "fields"],
+        "update" => &["entity", "key", "patch"],
+        _ => return Err(usage(op, "unknown_operation")),
+    };
+    if pos.len() != positional.len() {
+        return Err(usage(op, "positional_count"));
+    }
+    let mut args = Map::new();
+    for (name, v) in positional.iter().zip(pos) {
+        let j = if matches!(*name, "fields" | "patch") { parse_json(name, v)? } else { Json::String(v.clone()) };
+        args.insert((*name).into(), j);
+    }
+    for (k, v) in flags {
+        args.insert(k.clone(), v.clone());
+    }
+    Ok(Json::Object(args))
+}
+
+fn parse_flag(name: &str, value: Option<String>) -> Result<Json, Error> {
+    match name {
+        "desc" | "plan" => Ok(Json::Bool(true)),
+        "where" | "expected" => parse_json(name, &value.ok_or_else(|| usage(name, "value"))?),
+        "offset" | "limit" => value
+            .ok_or_else(|| usage(name, "value"))?
+            .parse::<u64>()
+            .map(Json::from)
+            .map_err(|_| usage(name, "integer")),
+        "order" | "key" => Ok(Json::String(value.ok_or_else(|| usage(name, "value"))?)),
+        _ => Err(usage(name, "unknown_flag")),
+    }
+}
+
+fn store_root(explicit: Option<PathBuf>) -> Result<PathBuf, Error> {
+    match explicit {
+        Some(p) => Ok(p),
+        None => {
+            let cwd = std::env::current_dir().map_err(|e| Error::io(std::path::Path::new("."), "cwd", e))?;
+            Store::find(cwd).ok_or_else(|| usage("store", "not_found"))
+        }
+    }
+}
+
+fn run_cli(argv: Vec<String>) -> Result<(Json, i32), Error> {
+    let mut store = None;
+    let mut pos = Vec::new();
+    let mut flags = Map::new();
+    let mut it = argv.into_iter();
+    while let Some(a) = it.next() {
+        if let Some(name) = a.strip_prefix("--") {
+            if name == "store" {
+                store = Some(PathBuf::from(it.next().ok_or_else(|| usage("store", "value"))?));
+                continue;
+            }
+            let takes = !matches!(name, "desc" | "plan");
+            let v = if takes { it.next() } else { None };
+            flags.insert(name.to_string(), parse_flag(name, v)?);
+        } else {
+            pos.push(a);
+        }
+    }
+    let Some(op) = pos.first().cloned() else { return Err(usage("operation", "required")) };
+    let root = store_root(store)?;
+    if op == "mcp" {
+        if pos.len() != 1 || !flags.is_empty() {
+            return Err(usage("mcp", "positional_count"));
+        }
+        serve(root)?;
+        return Ok((Json::Null, 0));
+    }
+    let args = cli_args(&op, &pos[1..], &flags)?;
+    let s = Store::open(&root)?;
+    let out = api::call(&s, &op, &args)?;
+    let code = if op == "check" && out["problems"].as_array().is_some_and(|p| !p.is_empty()) { 9 } else { 0 };
+    Ok((out, code))
+}
+
+fn tools() -> Json {
+    Json::Array(
+        OPERATIONS
+            .iter()
+            .map(|(name, doc, params)| {
+                let props: Map<String, Json> =
+                    params.iter().map(|(p, ty, _)| ((*p).to_string(), json!({ "type": ty }))).collect();
+                let required: Vec<&str> = params.iter().filter(|(.., r)| *r).map(|(p, ..)| *p).collect();
+                json!({
+                    "name": name,
+                    "description": doc,
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": props,
+                        "required": required,
+                        "additionalProperties": false,
+                    },
+                })
+            })
+            .collect(),
+    )
+}
+
+/// One JSON-RPC request of MCP: the response, or `None` for a notification.
+fn handle(root: &std::path::Path, watch: &Watch, req: &Json) -> Option<Json> {
+    let id = req.get("id").cloned()?;
+    let method = req["method"].as_str().unwrap_or("");
+    let result = match method {
+        "initialize" => {
+            let version = req["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18");
+            json!({
+                "protocolVersion": version,
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "flowmark", "version": env!("CARGO_PKG_VERSION") },
+            })
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({ "tools": tools() }),
+        "tools/call" => {
+            let name = req["params"]["name"].as_str().unwrap_or("");
+            if !OPERATIONS.iter().any(|(n, ..)| *n == name) {
+                return Some(
+                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32602, "message": "unknown tool" } }),
+                );
+            }
+            let args = req["params"].get("arguments").cloned().unwrap_or(json!({}));
+            // the schema is read again for each call, so a changed index.md is seen; the index is the watch's
+            let out = Store::open_watched(root, watch.cache.clone()).and_then(|s| api::call(&s, name, &args));
+            let (body, is_error) = match out {
+                Ok(j) => (j, false),
+                Err(e) => (json!({ "error": e.to_json() }), true),
+            };
+            let mut r = json!({ "content": [{ "type": "text", "text": body.to_string() }], "isError": is_error });
+            if body.is_object() {
+                r["structuredContent"] = body;
+            }
+            r
+        }
+        _ => {
+            return Some(
+                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "method not found" } }),
+            );
+        }
+    };
+    Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+/// The MCP server over stdio: one JSON-RPC message per line. It waits on its input, which wakes it; it ends at
+/// the input's end.
+fn serve(root: PathBuf) -> Result<(), Error> {
+    let root = std::fs::canonicalize(&root).map_err(|e| Error::io(&root, "open", e))?;
+    let watch = Watch::start(&root)?;
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let line = line.map_err(|e| Error::io(&root, "stdin", e))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let resp = match serde_json::from_str::<Json>(&line) {
+            Ok(req) => handle(&root, &watch, &req),
+            Err(_) => {
+                Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "parse error" } }))
+            }
+        };
+        if let Some(r) = resp {
+            writeln!(stdout, "{r}").and_then(|_| stdout.flush()).map_err(|e| Error::io(&root, "stdout", e))?;
+        }
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.is_empty() || argv.iter().any(|a| a == "--help" || a == "-h") {
+        eprintln!("{USAGE}");
+        return ExitCode::from(if argv.is_empty() { 2 } else { 0 });
+    }
+    let (out, code) = match run_cli(argv) {
+        Ok(x) => x,
+        Err(e) => (json!({ "error": e.to_json() }), e.exit_code()),
+    };
+    if !out.is_null() {
+        println!("{out}");
+    }
+    ExitCode::from(code as u8)
+}

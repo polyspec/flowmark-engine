@@ -1,0 +1,197 @@
+//! File-system steps (design §9): every write is a temporary file in `.flowmark/tmp/`, made durable, then put in
+//! place by one rename (replace) or one hard link (create, which fails when the file exists). The OS file lock on
+//! `.flowmark/lock` serialises engine writers; the OS wakes a waiting writer, so no writer polls.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use crate::error::{Error, Result};
+
+pub const STATE_DIR: &str = ".flowmark";
+
+/// A held write lock. The OS releases it when the handle is dropped or the process ends (§9).
+pub struct Lock {
+    _file: File,
+}
+
+impl Lock {
+    /// Wait for the store's write lock. Waiting is the OS's blocking lock, not a retry loop.
+    pub fn acquire(root: &Path) -> Result<Lock> {
+        let dir = root.join(STATE_DIR);
+        fs::create_dir_all(&dir).map_err(|e| Error::io(&dir, "create_dir", e))?;
+        let path = dir.join("lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| Error::io(&path, "open", e))?;
+        file.lock().map_err(|e| Error::io(&path, "lock", e))?;
+        Ok(Lock { _file: file })
+    }
+}
+
+/// Flush a directory's entries, so a rename or link in it survives a crash. Windows has no directory handle to
+/// flush through the standard library; there the rename itself is the step.
+pub fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(dir).and_then(|d| d.sync_all()).map_err(|e| Error::io(dir, "sync_dir", e))?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+fn tmp_dir(root: &Path) -> PathBuf {
+    root.join(STATE_DIR).join("tmp")
+}
+
+/// Remove what a crashed writer left in `.flowmark/tmp/`. Called only while holding the lock: temporary files are
+/// written only under the lock, so every one found then belongs to a writer that did not finish (§9).
+pub fn clean_tmp(root: &Path) -> Result<()> {
+    let dir = tmp_dir(root);
+    let entries = match fs::read_dir(&dir) {
+        Ok(x) => x,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::io(&dir, "read_dir", e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| Error::io(&dir, "read_dir", e))?;
+        let p = entry.path();
+        fs::remove_file(&p).map_err(|e| Error::io(&p, "remove", e))?;
+    }
+    Ok(())
+}
+
+fn random_hex() -> String {
+    let mut b = [0u8; 8];
+    // getrandom fails only where the OS has no random source; the pid then keeps names apart
+    let _ = getrandom::fill(&mut b);
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Write `bytes` to a new temporary file and flush it to the disk.
+fn write_temp(root: &Path, bytes: &[u8]) -> Result<PathBuf> {
+    let dir = tmp_dir(root);
+    fs::create_dir_all(&dir).map_err(|e| Error::io(&dir, "create_dir", e))?;
+    let path = dir.join(format!("{}-{}", std::process::id(), random_hex()));
+    let mut f =
+        OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| Error::io(&path, "create", e))?;
+    f.write_all(bytes).map_err(|e| Error::io(&path, "write", e))?;
+    f.sync_all().map_err(|e| Error::io(&path, "sync", e))?;
+    Ok(path)
+}
+
+/// Create the folders above `target` and flush each new folder's parent.
+fn make_parents(target: &Path) -> Result<()> {
+    let Some(parent) = target.parent() else { return Ok(()) };
+    let mut missing = Vec::new();
+    let mut p = parent;
+    while !p.exists() {
+        missing.push(p.to_path_buf());
+        match p.parent() {
+            Some(x) => p = x,
+            None => break,
+        }
+    }
+    fs::create_dir_all(parent).map_err(|e| Error::io(parent, "create_dir", e))?;
+    for m in missing.iter().rev() {
+        if let Some(up) = m.parent() {
+            sync_dir(up)?;
+        }
+    }
+    Ok(())
+}
+
+/// Create `target` with `bytes`; `Ok(false)` when it already exists (also when it differs only in case on a
+/// case-insensitive file system). The hard link is the one step that makes the file appear, whole.
+pub fn create_new(root: &Path, target: &Path, bytes: &[u8]) -> Result<bool> {
+    make_parents(target)?;
+    let tmp = write_temp(root, bytes)?;
+    let linked = fs::hard_link(&tmp, target);
+    fs::remove_file(&tmp).map_err(|e| Error::io(&tmp, "remove", e))?;
+    match linked {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => return Err(Error::io(target, "link", e)),
+    }
+    if let Some(dir) = target.parent() {
+        sync_dir(dir)?;
+    }
+    Ok(true)
+}
+
+/// Replace (or create) `target` with `bytes` by one rename.
+pub fn replace(root: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
+    make_parents(target)?;
+    let tmp = write_temp(root, bytes)?;
+    if let Err(e) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(Error::io(target, "rename", e));
+    }
+    if let Some(dir) = target.parent() {
+        sync_dir(dir)?;
+    }
+    Ok(())
+}
+
+/// Remove `target`, then each folder above it that is left empty, up to (not including) `stop`.
+pub fn remove(target: &Path, stop: &Path) -> Result<()> {
+    fs::remove_file(target).map_err(|e| Error::io(target, "remove", e))?;
+    let mut dir = target.parent();
+    while let Some(d) = dir {
+        if d == stop || !d.starts_with(stop) {
+            break;
+        }
+        // remove_dir refuses a folder that is not empty, which is the test
+        if fs::remove_dir(d).is_err() {
+            break;
+        }
+        dir = d.parent();
+    }
+    if let Some(d) = dir {
+        sync_dir(d)?;
+    }
+    Ok(())
+}
+
+/// What a walk of a collection folder found.
+#[derive(Debug, Default)]
+pub struct Walk {
+    /// Record files, `(path relative to the root with `/`, key)`, in no particular order.
+    pub records: Vec<(String, String)>,
+    /// Symbolic links: never followed (§3).
+    pub symlinks: Vec<String>,
+}
+
+/// Every `*.md` file under `root/folder` except `index.md` and entries whose name starts with a dot.
+pub fn walk(root: &Path, folder: &str) -> Result<Walk> {
+    let mut out = Walk::default();
+    let top = root.join(folder);
+    if !top.exists() {
+        return Ok(out);
+    }
+    let mut stack = vec![(top, folder.to_string())];
+    while let Some((dir, rel)) = stack.pop() {
+        let entries = fs::read_dir(&dir).map_err(|e| Error::io(&dir, "read_dir", e))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| Error::io(&dir, "read_dir", e))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let ty = entry.file_type().map_err(|e| Error::io(&entry.path(), "stat", e))?;
+            let r = format!("{rel}/{name}");
+            if ty.is_symlink() {
+                out.symlinks.push(r);
+            } else if ty.is_dir() {
+                stack.push((entry.path(), r));
+            } else if let Some(key) = name.strip_suffix(".md")
+                && name != "index.md"
+            {
+                out.records.push((r, key.to_string()));
+            }
+        }
+    }
+    Ok(out)
+}

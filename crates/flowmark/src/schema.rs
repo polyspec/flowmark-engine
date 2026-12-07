@@ -70,6 +70,11 @@ pub enum Rule {
     RequiredIn,
     /// `%% was <old> <new>`: `new` is not a state, or `old` still is one.
     StateRename,
+    /// `UK` on a field placed in the heading, body or a section: uniqueness is checked from the index, which
+    /// holds the frontmatter only.
+    UniquePlaced,
+    /// A `default` that does not read as a value of its field.
+    Default,
 }
 
 impl Rule {
@@ -111,6 +116,8 @@ impl Rule {
             Unreachable => "unreachable",
             RequiredIn => "required_in",
             StateRename => "state_rename",
+            UniquePlaced => "unique_placed",
+            Default => "default",
         }
     }
 }
@@ -570,6 +577,9 @@ fn parse_er(text: &str, first_line: usize) -> Result<Vec<Entity>, SchemaError> {
         if f.list && f.optional {
             return err(n, col, Rule::OptionalList, fname);
         }
+        if f.unique && f.place != Place::Front {
+            return err(n, col, Rule::UniquePlaced, fname);
+        }
         if f.ty == Type::Rank && fields.iter().any(|x| x.ty == Type::Rank) {
             return err(n, col, Rule::RankTwice, fname);
         }
@@ -922,6 +932,11 @@ fn bind(entities: &mut [Entity], machines: &[Machine]) -> Result<(), SchemaError
             if matches!(&f.ty, Type::Enum(v) if v.is_empty()) {
                 return err(f.line, 1, Rule::EnumValues, f.name.as_str());
             }
+            if let Some(d) = &f.default
+                && !default_fits(f, d)
+            {
+                return err(f.line, 1, Rule::Default, d.as_str());
+            }
             if f.required_in.is_empty() {
                 continue;
             }
@@ -932,4 +947,23 @@ fn bind(entities: &mut [Entity], machines: &[Machine]) -> Result<(), SchemaError
         }
     }
     Ok(())
+}
+
+/// A default reads as a value of its field by the frontmatter form, and is one of the field's values.
+fn default_fits(f: &Field, d: &str) -> bool {
+    use crate::value::{Value, is_date, is_datetime, parse_front};
+    let Ok(v) = parse_front(f, d) else { return false };
+    let items = match &v {
+        Value::List(x) => x.clone(),
+        x => vec![x.clone()],
+    };
+    items.iter().all(|x| match (&f.ty, x) {
+        (Type::Enum(values), Value::Str(s)) => values.contains(s),
+        (Type::Date, Value::Str(s)) => is_date(s),
+        (Type::Datetime, Value::Str(s)) => is_datetime(s),
+        (Type::Rank, Value::Str(s)) => crate::key::is_rank(s),
+        (Type::Ref(_), _) => false,
+        (Type::Text, Value::Str(s)) => !s.contains('\n'),
+        _ => true,
+    })
 }

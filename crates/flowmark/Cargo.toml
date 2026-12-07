@@ -6,3 +6,10 @@ version.workspace = true
 publish.workspace = true
 
 [dependencies]
+getrandom = "0.4"
+serde_json = { version = "1", features = ["preserve_order"] }
+notify = "8"
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"

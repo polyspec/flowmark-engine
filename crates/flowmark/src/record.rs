@@ -1,0 +1,229 @@
+//! The record codec (design §6): a record file is frontmatter, an optional `# ` heading and body, and `## ` sections.
+//! `emit(parse(s)) == s` for every file in the standard form (K5); a file in another form whose meaning is clear is
+//! read, and `check` reports that its form is not the standard one.
+
+use crate::schema::{Entity, Place};
+use crate::value::{self, Fields, Value};
+
+/// Why a record file cannot be read: the 1-based line and column, and a rule code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Malformed {
+    pub line: usize,
+    pub col: usize,
+    pub rule: &'static str,
+}
+
+fn bad<T>(line: usize, col: usize, rule: &'static str) -> Result<T, Malformed> {
+    Err(Malformed { line, col, rule })
+}
+
+/// A fenced code block's opening: its character and length, when `line` opens or closes one.
+fn fence(line: &str) -> Option<(u8, usize)> {
+    let t = line.trim_start_matches(' ');
+    if line.len() - t.len() > 3 {
+        return None;
+    }
+    let c = *t.as_bytes().first()?;
+    if c != b'`' && c != b'~' {
+        return None;
+    }
+    let n = t.bytes().take_while(|&x| x == c).count();
+    (n >= 3).then_some((c, n))
+}
+
+/// The text of `lines` without the blank lines at either end; `None` when nothing is left.
+fn trimmed(lines: &[&str]) -> Option<String> {
+    let first = lines.iter().position(|l| !l.trim().is_empty())?;
+    let last = lines.iter().rposition(|l| !l.trim().is_empty())?;
+    Some(lines[first..=last].join("\n"))
+}
+
+/// Read a record file of entity `e`.
+pub fn parse(e: &Entity, text: &str) -> Result<Fields, Malformed> {
+    let lines: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    let mut fields = Fields::new();
+    let mut i = 0;
+    if lines.first() == Some(&"---") {
+        i = 1;
+        loop {
+            // the last element is what follows the final newline: reaching it means no closing `---`
+            let Some(l) = lines.get(i).filter(|_| i + 1 < lines.len() || !lines[i].is_empty()) else {
+                return bad(1, 1, "front_not_closed");
+            };
+            i += 1;
+            if *l == "---" {
+                break;
+            }
+            let Some((name, text)) = l.split_once(": ") else { return bad(i, 1, "front_line") };
+            let Some(f) = e.field(name).filter(|f| f.place == Place::Front) else {
+                return bad(i, 1, "undeclared_field");
+            };
+            if fields.contains_key(name) {
+                return bad(i, 1, "field_twice");
+            }
+            let v = value::parse_front(f, text).or_else(|(c, rule)| bad(i, name.len() + 3 + c, rule))?;
+            if !matches!(&v, Value::List(x) if x.is_empty()) {
+                fields.insert(name.to_string(), v);
+            }
+        }
+    }
+    let heading = e.fields.iter().find(|f| f.place == Place::Heading);
+    let body = e.fields.iter().find(|f| f.place == Place::Body);
+    let section = |title: &str| {
+        e.fields.iter().find(|f| matches!(&f.place, Place::Section(t) if t == title)).map(|f| f.name.clone())
+    };
+    // the lines before the first section, then each section: (field, its first line index)
+    let mut pre: Vec<(usize, &str)> = Vec::new();
+    let mut cur: Option<(String, Vec<&str>)> = None;
+    let mut open: Option<(u8, usize)> = None;
+    let mut done = Vec::new();
+    for (j, l) in lines.iter().enumerate().skip(i) {
+        let n = j + 1;
+        match (open, fence(l)) {
+            (None, Some(f)) => open = Some(f),
+            (Some((c, len)), Some((c2, len2))) if c == c2 && len2 >= len && l.trim().bytes().all(|x| x == c) => {
+                open = None
+            }
+            _ => {}
+        }
+        if open.is_none()
+            && let Some(title) = l.strip_prefix("## ")
+        {
+            let Some(name) = section(title) else { return bad(n, 1, "undeclared_section") };
+            if fields.contains_key(&name) || cur.as_ref().is_some_and(|(c, _)| *c == name) || done.contains(&name) {
+                return bad(n, 1, "section_twice");
+            }
+            if let Some((c, buf)) = cur.take() {
+                fields.insert(c.clone(), Value::Str(trimmed(&buf).unwrap_or_default()));
+                done.push(c);
+            }
+            cur = Some((name, Vec::new()));
+            continue;
+        }
+        match &mut cur {
+            Some((_, buf)) => buf.push(l),
+            None => pre.push((n, l)),
+        }
+    }
+    if let Some((c, buf)) = cur.take() {
+        fields.insert(c, Value::Str(trimmed(&buf).unwrap_or_default()));
+    }
+    let mut rest: &[(usize, &str)] = &pre;
+    if let Some(h) = heading {
+        let first = rest.iter().position(|(_, l)| !l.trim().is_empty());
+        if let Some(k) = first
+            && let Some(t) = rest[k].1.strip_prefix("# ")
+        {
+            fields.insert(h.name.clone(), Value::Str(t.to_string()));
+            rest = &rest[k + 1..];
+        }
+    }
+    let text: Vec<&str> = rest.iter().map(|(_, l)| *l).collect();
+    if let Some(t) = trimmed(&text) {
+        match body {
+            Some(b) => {
+                fields.insert(b.name.clone(), Value::Str(t));
+            }
+            None => {
+                let n = rest.iter().find(|(_, l)| !l.trim().is_empty()).map_or(1, |(n, _)| *n);
+                return bad(n, 1, "text_before_section");
+            }
+        }
+    }
+    Ok(fields)
+}
+
+/// Write a record in the standard form: LF line ends, one blank line between blocks, one newline at the end.
+pub fn emit(e: &Entity, fields: &Fields) -> String {
+    let mut blocks = Vec::new();
+    let front: Vec<String> = e
+        .fields
+        .iter()
+        .filter(|f| f.place == Place::Front)
+        .filter_map(|f| match fields.get(&f.name)? {
+            Value::List(x) if x.is_empty() => None,
+            v => Some(format!("{}: {}", f.name, value::emit_front(&f.ty, v))),
+        })
+        .collect();
+    if !front.is_empty() {
+        blocks.push(format!("---\n{}\n---", front.join("\n")));
+    }
+    let text = |name: &str| match fields.get(name) {
+        Some(Value::Str(s)) => Some(s.as_str()),
+        _ => None,
+    };
+    for f in &e.fields {
+        match &f.place {
+            Place::Heading => {
+                if let Some(t) = text(&f.name) {
+                    blocks.push(format!("# {t}"));
+                }
+            }
+            Place::Body => {
+                if let Some(t) = text(&f.name).filter(|t| !t.is_empty()) {
+                    blocks.push(t.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    for f in &e.fields {
+        if let (Place::Section(title), Some(t)) = (&f.place, text(&f.name)) {
+            blocks.push(if t.is_empty() { format!("## {title}") } else { format!("## {title}\n\n{t}") });
+        }
+    }
+    if blocks.is_empty() { String::new() } else { blocks.join("\n\n") + "\n" }
+}
+
+/// The relative links of a text (§6): markdown links whose target is neither root-relative (`/…`), a fragment
+/// (`#…`) nor a URL with a scheme. Code spans and fenced blocks are not read.
+pub fn relative_links(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut open: Option<(u8, usize)> = None;
+    for l in text.lines() {
+        match (open, fence(l)) {
+            (None, Some(f)) => {
+                open = Some(f);
+                continue;
+            }
+            (Some((c, len)), Some((c2, len2))) if c == c2 && len2 >= len => {
+                open = None;
+                continue;
+            }
+            (Some(_), _) => continue,
+            _ => {}
+        }
+        // drop code spans
+        let mut plain = String::new();
+        for (k, part) in l.split('`').enumerate() {
+            if k % 2 == 0 {
+                plain.push_str(part);
+            }
+        }
+        let mut targets = Vec::new();
+        let mut rest = plain.as_str();
+        while let Some(p) = rest.find("](") {
+            let t = &rest[p + 2..];
+            let end = t.find(')').unwrap_or(t.len());
+            targets.push(t[..end].split_whitespace().next().unwrap_or("").to_string());
+            rest = &t[end..];
+        }
+        // a reference definition: `[x]: target`
+        let lt = plain.trim_start();
+        if lt.starts_with('[')
+            && let Some(p) = lt.find("]: ")
+        {
+            targets.push(lt[p + 3..].split_whitespace().next().unwrap_or("").to_string());
+        }
+        for t in targets {
+            let t = t.trim_start_matches('<').trim_end_matches('>');
+            let scheme = t.split_once(':').is_some_and(|(s, _)| {
+                !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'-' || c == b'.')
+            });
+            if !t.is_empty() && !t.starts_with('/') && !t.starts_with('#') && !scheme {
+                out.push(t.to_string());
+            }
+        }
+    }
+    out
+}

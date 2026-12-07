@@ -1,0 +1,657 @@
+//! The operations (design §8): insert, get, update, delete, list, next. Each write changes one file (K2) under
+//! the store's write lock (§9); reads take no lock.
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use crate::error::{Error, Referrer, Result};
+use crate::fsio::{self, Lock, STATE_DIR};
+use crate::index::{self, Cache, EntityIndex};
+use crate::key;
+use crate::record;
+use crate::schema::{Entity, KeyKind, Part, Place, Schema, Type};
+use crate::value::{self, Fields, Value};
+
+pub const PLAN: &str = "migrate.json";
+
+/// An opened store: its root, and the schema read from the root's `index.md`.
+pub struct Store {
+    pub(crate) root: PathBuf,
+    pub schema: Schema,
+    pub(crate) schema_text: String,
+    pub(crate) cache: Option<Arc<Cache>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Record {
+    pub key: String,
+    pub fields: Fields,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Changed,
+    /// The stored record already had the patch's values: nothing was written (§4.5, retry).
+    Unchanged,
+}
+
+/// A patch or an `expected` set: a field and its value, `None` for "no value".
+pub type Patch = BTreeMap<String, Option<Value>>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pred {
+    /// The value is one of these.
+    In(Vec<Value>),
+    /// The list holds this value.
+    Contains(Value),
+    /// The field has no value.
+    Missing,
+    /// Within the bounds, both inclusive; a missing bound does not limit.
+    Range(Option<Value>, Option<Value>),
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Query {
+    /// AND of one predicate per field.
+    pub filter: Vec<(String, Pred)>,
+    /// A frontmatter field and whether descending; `None` is the key, ascending.
+    pub order: Option<(String, bool)>,
+    pub offset: usize,
+    pub limit: usize,
+}
+
+/// One record of a page: its fields, or why its file cannot be read (it keeps its place, §8).
+#[derive(Debug)]
+pub struct Item {
+    pub key: String,
+    pub record: Result<Fields>,
+}
+
+#[derive(Debug)]
+pub struct Page {
+    pub items: Vec<Item>,
+    pub has_more: bool,
+}
+
+/// Where a state field can go from a record's current state (§4.5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Next {
+    pub field: String,
+    pub from: Option<String>,
+    /// `(state, label, the fields that state requires and the record lacks)`.
+    pub to: Vec<(String, Option<String>, Vec<String>)>,
+}
+
+fn invalid(key: &str, field: &str, rule: &'static str) -> Error {
+    Error::Invalid { key: key.to_string(), field: field.to_string(), rule }
+}
+
+fn cmp_value(a: &Value, b: &Value) -> Ordering {
+    match (a, b) {
+        (Value::Str(x), Value::Str(y)) => x.cmp(y),
+        (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        (Value::Real(x), Value::Real(y)) => x.total_cmp(y),
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        _ => Ordering::Equal,
+    }
+}
+
+/// Absent and the empty list are one thing (§4.1).
+fn norm(v: Option<&Value>) -> Option<&Value> {
+    v.filter(|v| !matches!(v, Value::List(x) if x.is_empty()))
+}
+
+impl Store {
+    /// Open the store whose root `index.md` holds the schema.
+    pub fn open(root: impl AsRef<Path>) -> Result<Store> {
+        let root = root.as_ref();
+        let root = fs::canonicalize(root).map_err(|e| Error::io(root, "open", e))?;
+        let p = root.join("index.md");
+        let text = fs::read_to_string(&p).map_err(|e| Error::io(&p, "read", e))?;
+        let schema = Schema::from_index(&text).map_err(|e| Error::Schema {
+            path: "index.md".into(),
+            line: e.line,
+            col: e.col,
+            rule: e.rule.code(),
+            subject: e.subject,
+        })?;
+        Ok(Store { root, schema, schema_text: text, cache: None })
+    }
+
+    /// Open the store with the in-memory index of a watch (§10).
+    pub fn open_watched(root: impl AsRef<Path>, cache: Arc<Cache>) -> Result<Store> {
+        let mut s = Store::open(root)?;
+        s.cache = Some(cache);
+        Ok(s)
+    }
+
+    /// The nearest folder at or above `start` whose `index.md` holds an erDiagram block (§8.1).
+    pub fn find(start: impl AsRef<Path>) -> Option<PathBuf> {
+        let mut dir = fs::canonicalize(start.as_ref()).ok();
+        while let Some(d) = dir {
+            if fs::read_to_string(d.join("index.md")).is_ok_and(|t| t.lines().any(|l| l.trim() == "erDiagram")) {
+                return Some(d);
+            }
+            dir = d.parent().map(Path::to_path_buf);
+        }
+        None
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn entity(&self, name: &str) -> Result<&Entity> {
+        self.schema.entity(name).ok_or_else(|| invalid("", name, "unknown_entity"))
+    }
+
+    pub(crate) fn plan_path(&self) -> PathBuf {
+        self.root.join(STATE_DIR).join(PLAN)
+    }
+
+    /// An unfinished migrate plan holds the store: every other operation waits for `migrate` (§12).
+    pub(crate) fn not_migrating(&self) -> Result<()> {
+        if self.plan_path().exists() { Err(Error::Locked { holder: "migrate" }) } else { Ok(()) }
+    }
+
+    /// Run `f` holding the write lock, after removing what a crashed writer left (§9).
+    pub(crate) fn locked<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.not_migrating()?;
+        let _lock = Lock::acquire(&self.root)?;
+        self.not_migrating()?;
+        fsio::clean_tmp(&self.root)?;
+        f()
+    }
+
+    pub fn index(&self, e: &Entity) -> Result<EntityIndex> {
+        index::current(&self.root, e, self.cache.as_deref())
+    }
+
+    /// The path of a record, after checking the key (a key is a file name, so it is checked before any path use).
+    pub(crate) fn path_of(&self, e: &Entity, key: &str) -> Result<(String, PathBuf)> {
+        key::check(e.key_kind, key).map_err(|rule| invalid(key, &e.key_name, rule))?;
+        let rel = e.file.path_of(key).ok_or_else(|| invalid(key, &e.key_name, "key_template"))?;
+        let p = self.root.join(&rel);
+        Ok((rel, p))
+    }
+
+    /// The text of a record, or `None` when there is no file of exactly that name (a case-insensitive file system
+    /// would open `f1234.md` for `F1234.md`).
+    fn read_text(&self, e: &Entity, key: &str) -> Result<Option<(String, String)>> {
+        let (rel, p) = self.path_of(e, key)?;
+        let text = match fs::read(&p) {
+            Ok(b) => b,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(Error::io(&p, "read", err)),
+        };
+        let name = format!("{key}.md");
+        let dir = p.parent().unwrap_or(&self.root);
+        let exact = fs::read_dir(dir)
+            .map_err(|err| Error::io(dir, "read_dir", err))?
+            .filter_map(|x| x.ok())
+            .any(|x| x.file_name().to_str() == Some(name.as_str()));
+        if !exact {
+            return Ok(None);
+        }
+        let text = String::from_utf8(text).map_err(|u| Error::Malformed {
+            path: rel.clone(),
+            line: 1,
+            col: u.utf8_error().valid_up_to() + 1,
+            rule: "utf8",
+        })?;
+        Ok(Some((rel, text)))
+    }
+
+    fn read_fields(&self, e: &Entity, key: &str) -> Result<Fields> {
+        let Some((rel, text)) = self.read_text(e, key)? else {
+            return Err(Error::NotFound { entity: e.name.clone(), key: key.to_string() });
+        };
+        record::parse(e, &text).map_err(|m| Error::Malformed { path: rel, line: m.line, col: m.col, rule: m.rule })
+    }
+
+    pub fn get(&self, entity: &str, key: &str) -> Result<Record> {
+        self.not_migrating()?;
+        let e = self.entity(entity)?;
+        Ok(Record { key: key.to_string(), fields: self.read_fields(e, key)? })
+    }
+
+    /// The file text of fields, refused when reading it back would not give the same fields (K5): a section text
+    /// that holds a declared `## ` title, a body that starts with `# `, blank lines at either end of a text.
+    fn render(&self, e: &Entity, key: &str, f: &Fields) -> Result<String> {
+        if let Some((field, rule)) = value::validate(&self.schema, e, f).into_iter().next() {
+            return Err(Error::Invalid { key: key.to_string(), field, rule });
+        }
+        let text = record::emit(e, f);
+        match record::parse(e, &text) {
+            Ok(back) if back == *f => Ok(text),
+            back => {
+                // the field that does not come back as it went in
+                let back = back.unwrap_or_default();
+                let field =
+                    e.fields.iter().find(|x| f.get(&x.name) != back.get(&x.name)).map_or("", |x| x.name.as_str());
+                Err(invalid(key, field, "not_representable"))
+            }
+        }
+    }
+
+    /// Refuse a value of a `UK` field or a unique reference (`o|`) that another record holds.
+    fn check_unique(&self, e: &Entity, key: &str, f: &Fields, only: Option<&[String]>) -> Result<()> {
+        let uniq: Vec<_> = e
+            .fields
+            .iter()
+            .filter(|x| x.unique && x.place == Place::Front)
+            .filter(|x| only.is_none_or(|o| o.contains(&x.name)))
+            .filter(|x| norm(f.get(&x.name)).is_some())
+            .collect();
+        if uniq.is_empty() {
+            return Ok(());
+        }
+        let ix = self.index(e)?;
+        for (k, entry) in &ix.entries {
+            let Ok(other) = &entry.front else { continue };
+            if k == key {
+                continue;
+            }
+            for x in &uniq {
+                if norm(other.get(&x.name)) == norm(f.get(&x.name)) {
+                    return Err(invalid(key, &x.name, "unique"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a reference to a record that does not exist (§11). `before` holds the values already stored, which
+    /// are not checked again: a dangling reference a person wrote is reported by `check`, and does not block an
+    /// unrelated update.
+    fn check_refs(&self, e: &Entity, key: &str, f: &Fields, before: Option<&Fields>) -> Result<()> {
+        for x in &e.fields {
+            let Type::Ref(target) = &x.ty else { continue };
+            let vals = match norm(f.get(&x.name)) {
+                Some(Value::List(v)) => v.iter().collect::<Vec<_>>(),
+                Some(v) => vec![v],
+                None => continue,
+            };
+            let old: Vec<&Value> = match before.and_then(|b| norm(b.get(&x.name))) {
+                Some(Value::List(v)) => v.iter().collect(),
+                Some(v) => vec![v],
+                None => vec![],
+            };
+            let te = self.entity(target)?;
+            for v in vals {
+                if old.contains(&v) {
+                    continue;
+                }
+                let Value::Str(t) = v else { continue };
+                if self.read_text(te, t)?.is_none() {
+                    return Err(Error::Dangling { key: key.to_string(), field: x.name.clone(), target: t.clone() });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Insert a record. `key` is the user key, or `None` for an entity whose key is a timekey. Returns the key.
+    pub fn insert(&self, entity: &str, key: Option<&str>, mut fields: Fields) -> Result<String> {
+        let e = self.entity(entity)?;
+        let shown = key.unwrap_or("");
+        fields.retain(|_, v| !matches!(v, Value::List(x) if x.is_empty()));
+        if fields.contains_key(&e.key_name) {
+            return Err(invalid(shown, &e.key_name, "key_in_fields"));
+        }
+        for f in &e.fields {
+            if let (Some(d), false) = (&f.default, fields.contains_key(&f.name)) {
+                let v = value::parse_front(f, d).map_err(|_| invalid(shown, &f.name, "default"))?;
+                fields.insert(f.name.clone(), v);
+            }
+        }
+        for m in self.schema.machines.iter().filter(|m| m.entity == e.name) {
+            match fields.get(&m.field) {
+                Some(Value::Str(s)) if !m.starts.contains(s) => return Err(invalid(shown, &m.field, "start")),
+                None if m.starts.len() == 1 => {
+                    fields.insert(m.field.clone(), Value::Str(m.starts[0].clone()));
+                }
+                _ => {}
+            }
+        }
+        match (e.key_kind, key) {
+            (KeyKind::User, None) => return Err(invalid("", &e.key_name, "required")),
+            (KeyKind::Time, Some(k)) => return Err(invalid(k, &e.key_name, "key_generated")),
+            (KeyKind::User, Some(k)) => {
+                key::check_user(k).map_err(|rule| invalid(k, &e.key_name, rule))?;
+            }
+            (KeyKind::Time, None) => {}
+        }
+        self.locked(|| {
+            let rank = e.fields.iter().find(|f| f.ty == Type::Rank);
+            if let Some(r) = rank.filter(|r| !fields.contains_key(&r.name)) {
+                let ix = self.index(e)?;
+                let last = ix
+                    .entries
+                    .values()
+                    .filter_map(|x| match x.front.as_ref().ok()?.get(&r.name)? {
+                        Value::Str(s) if key::is_rank(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .max();
+                let v = key::rank_between(last.as_deref(), None).ok_or_else(|| invalid(shown, &r.name, "rank"))?;
+                fields.insert(r.name.clone(), Value::Str(v));
+            }
+            let text = self.render(e, shown, &fields)?;
+            self.check_unique(e, shown, &fields, None)?;
+            self.check_refs(e, shown, &fields, None)?;
+            match key {
+                Some(k) => {
+                    let ix = self.index(e)?;
+                    if ix.entries.keys().any(|x| x.eq_ignore_ascii_case(k)) {
+                        return Err(invalid(k, &e.key_name, "unique"));
+                    }
+                    let (_, p) = self.path_of(e, k)?;
+                    if !fsio::create_new(&self.root, &p, text.as_bytes())? {
+                        return Err(invalid(k, &e.key_name, "unique"));
+                    }
+                    Ok(k.to_string())
+                }
+                None => loop {
+                    let k = key::new_timekey(SystemTime::now())
+                        .map_err(|err| Error::io(&self.root, "random", std::io::Error::other(err.to_string())))?;
+                    let (_, p) = self.path_of(e, &k)?;
+                    // a taken key is drawn again: 30 random bits make a second draw rare (§5)
+                    if fsio::create_new(&self.root, &p, text.as_bytes())? {
+                        break Ok(k);
+                    }
+                },
+            }
+        })
+    }
+
+    /// Change the fields of `patch` (a `None` value removes the field's value), if the stored fields of `expected`
+    /// still hold the expected values (§8).
+    pub fn update(&self, entity: &str, key: &str, patch: &Patch, expected: &Patch) -> Result<Outcome> {
+        let e = self.entity(entity)?;
+        for name in patch.keys().chain(expected.keys()) {
+            if *name == e.key_name {
+                return Err(invalid(key, name, "key_immutable"));
+            }
+            if e.field(name).is_none() {
+                return Err(invalid(key, name, "unknown_field"));
+            }
+        }
+        self.locked(|| {
+            let cur = self.read_fields(e, key)?;
+            if patch.iter().all(|(k, v)| norm(cur.get(k)) == norm(v.as_ref())) {
+                return Ok(Outcome::Unchanged);
+            }
+            for (k, v) in expected {
+                if norm(cur.get(k)) != norm(v.as_ref()) {
+                    return Err(Error::Conflict {
+                        key: key.to_string(),
+                        field: k.clone(),
+                        expected: v.clone(),
+                        actual: cur.get(k).cloned(),
+                    });
+                }
+            }
+            let mut new = cur.clone();
+            for (k, v) in patch {
+                match norm(v.as_ref()) {
+                    Some(v) => new.insert(k.clone(), v.clone()),
+                    None => new.remove(k),
+                };
+            }
+            for m in self.schema.machines.iter().filter(|m| m.entity == e.name) {
+                let (from, to) = (norm(cur.get(&m.field)), norm(new.get(&m.field)));
+                if from == to {
+                    continue;
+                }
+                if let (Some(Value::Str(a)), Some(Value::Str(b))) = (from, to)
+                    && !m.allows(a, b)
+                {
+                    return Err(Error::Transition {
+                        key: key.to_string(),
+                        field: m.field.clone(),
+                        from: a.clone(),
+                        to: b.clone(),
+                        allowed: m.next(a).into_iter().map(String::from).collect(),
+                    });
+                }
+            }
+            let text = self.render(e, key, &new)?;
+            let changed: Vec<String> = patch.keys().cloned().collect();
+            self.check_unique(e, key, &new, Some(&changed))?;
+            self.check_refs(e, key, &new, Some(&cur))?;
+            let (_, p) = self.path_of(e, key)?;
+            fsio::replace(&self.root, &p, text.as_bytes())?;
+            Ok(Outcome::Changed)
+        })
+    }
+
+    /// The records that point at `entity`/`key` (§11), from the index.
+    pub fn referrers(&self, entity: &str, key: &str) -> Result<Vec<Referrer>> {
+        let mut by = Vec::new();
+        for x in &self.schema.entities {
+            let fields: Vec<_> = x.fields.iter().filter(|f| f.ty == Type::Ref(entity.to_string())).collect();
+            if fields.is_empty() {
+                continue;
+            }
+            let ix = self.index(x)?;
+            for (k, entry) in &ix.entries {
+                let Ok(front) = &entry.front else { continue };
+                for f in &fields {
+                    let hit = match front.get(&f.name) {
+                        Some(Value::Str(s)) => s == key,
+                        Some(Value::List(v)) => v.iter().any(|v| matches!(v, Value::Str(s) if s == key)),
+                        _ => false,
+                    };
+                    if hit {
+                        by.push(Referrer { entity: x.name.clone(), key: k.clone(), field: f.name.clone() });
+                    }
+                }
+            }
+        }
+        Ok(by)
+    }
+
+    /// Delete a record that no record points at (restrict, §11), if `expected` still holds.
+    pub fn delete(&self, entity: &str, key: &str, expected: &Patch) -> Result<()> {
+        let e = self.entity(entity)?;
+        self.locked(|| {
+            let (_, p) = self.path_of(e, key)?;
+            if self.read_text(e, key)?.is_none() {
+                return Err(Error::NotFound { entity: e.name.clone(), key: key.to_string() });
+            }
+            if !expected.is_empty() {
+                let cur = self.read_fields(e, key)?;
+                for (k, v) in expected {
+                    if norm(cur.get(k)) != norm(v.as_ref()) {
+                        return Err(Error::Conflict {
+                            key: key.to_string(),
+                            field: k.clone(),
+                            expected: v.clone(),
+                            actual: cur.get(k).cloned(),
+                        });
+                    }
+                }
+            }
+            let by = self.referrers(&e.name, key)?;
+            if !by.is_empty() {
+                return Err(Error::Referenced { key: key.to_string(), by });
+            }
+            fsio::remove(&p, &self.root.join(e.file.folder()))
+        })
+    }
+
+    /// True when walking the template's folders in name order visits keys in key order (§10): no bucket, and slices
+    /// that follow each other from the key's start (a timekey may skip its fixed `-` at 8 and 15).
+    fn key_ordered(e: &Entity) -> bool {
+        let mut end = 0;
+        for p in &e.file.parts {
+            match p {
+                Part::Bucket => return false,
+                Part::Slice(a, b) => {
+                    let gap_ok = *a == end || (e.key_kind == KeyKind::Time && (end..*a).all(|i| i == 8 || i == 15));
+                    if !gap_ok {
+                        return false;
+                    }
+                    end = *b;
+                }
+                Part::Lit(_) | Part::Key => {}
+            }
+        }
+        true
+    }
+
+    /// Keys in key order from `offset`, `limit + 1` at most, reading only folder and file names (§10).
+    fn walk_keys(&self, e: &Entity, offset: usize, want: usize) -> Result<Vec<String>> {
+        fn visit(dir: &Path, skip: &mut usize, want: usize, out: &mut Vec<String>) -> Result<()> {
+            let mut dirs = Vec::new();
+            let mut keys = Vec::new();
+            let entries = match fs::read_dir(dir) {
+                Ok(x) => x,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(Error::io(dir, "read_dir", e)),
+            };
+            for entry in entries {
+                let entry = entry.map_err(|e| Error::io(dir, "read_dir", e))?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let ty = entry.file_type().map_err(|e| Error::io(&entry.path(), "stat", e))?;
+                if ty.is_dir() {
+                    dirs.push(name);
+                } else if ty.is_file()
+                    && name != "index.md"
+                    && let Some(k) = name.strip_suffix(".md")
+                {
+                    keys.push(k.to_string());
+                }
+            }
+            keys.sort();
+            for k in keys {
+                if out.len() >= want {
+                    return Ok(());
+                }
+                if *skip > 0 {
+                    *skip -= 1;
+                } else {
+                    out.push(k);
+                }
+            }
+            dirs.sort();
+            for d in dirs {
+                if out.len() >= want {
+                    return Ok(());
+                }
+                visit(&dir.join(d), skip, want, out)?;
+            }
+            Ok(())
+        }
+        let mut out = Vec::new();
+        let mut skip = offset;
+        visit(&self.root.join(e.file.folder()), &mut skip, want, &mut out)?;
+        Ok(out)
+    }
+
+    /// A page of records (§8): filter and order on frontmatter fields, `has_more` from one record more.
+    pub fn list(&self, entity: &str, q: &Query) -> Result<Page> {
+        self.not_migrating()?;
+        let e = self.entity(entity)?;
+        for (name, pred) in &q.filter {
+            let f =
+                e.field(name).filter(|f| f.place == Place::Front).ok_or_else(|| invalid("", name, "filter_field"))?;
+            let ordered =
+                matches!(f.ty, Type::Int | Type::Real | Type::Date | Type::Datetime | Type::Rank | Type::Text);
+            match pred {
+                Pred::Contains(_) if !f.list => return Err(invalid("", name, "filter_contains")),
+                Pred::Range(..) if !ordered || f.list => return Err(invalid("", name, "filter_range")),
+                _ => {}
+            }
+        }
+        if let Some((name, _)) = &q.order
+            && (e.field(name).is_none_or(|f| f.place != Place::Front || f.list))
+        {
+            return Err(invalid("", name, "order_field"));
+        }
+        let want = q.limit.saturating_add(1);
+        let keys: Vec<String> = if q.filter.is_empty() && q.order.is_none() && Self::key_ordered(e) {
+            self.walk_keys(e, q.offset, want)?
+        } else {
+            let ix = self.index(e)?;
+            let mut rows: Vec<(&String, Option<&Fields>)> = ix
+                .entries
+                .iter()
+                .map(|(k, x)| (k, x.front.as_ref().ok()))
+                .filter(|(_, f)| q.filter.iter().all(|(name, p)| f.is_some_and(|f| matches(f.get(name), p))))
+                .collect();
+            if let Some((name, desc)) = &q.order {
+                rows.sort_by(|(ka, a), (kb, b)| {
+                    let va = a.and_then(|f| f.get(name));
+                    let vb = b.and_then(|f| f.get(name));
+                    let o = match (va, vb) {
+                        (Some(x), Some(y)) if *desc => cmp_value(y, x),
+                        (Some(x), Some(y)) => cmp_value(x, y),
+                        // no value goes last in both directions
+                        (Some(_), None) => Ordering::Less,
+                        (None, Some(_)) => Ordering::Greater,
+                        (None, None) => Ordering::Equal,
+                    };
+                    o.then_with(|| ka.cmp(kb))
+                });
+            }
+            rows.into_iter().skip(q.offset).take(want).map(|(k, _)| k.clone()).collect()
+        };
+        let has_more = keys.len() > q.limit;
+        let items = keys.into_iter().take(q.limit).map(|k| Item { record: self.read_fields(e, &k), key: k }).collect();
+        Ok(Page { items, has_more })
+    }
+
+    /// Where each state field of a record can go, and what each state requires that the record lacks (§4.5).
+    pub fn next(&self, entity: &str, key: &str) -> Result<Vec<Next>> {
+        self.not_migrating()?;
+        let e = self.entity(entity)?;
+        let f = self.read_fields(e, key)?;
+        let mut out = Vec::new();
+        for m in self.schema.machines.iter().filter(|m| m.entity == e.name) {
+            let from = match f.get(&m.field) {
+                Some(Value::Str(s)) => Some(s.clone()),
+                _ => None,
+            };
+            let targets: Vec<(String, Option<String>)> = match &from {
+                Some(s) => m.edges.iter().filter(|x| x.from == *s).map(|x| (x.to.clone(), x.label.clone())).collect(),
+                None => m.starts.iter().map(|s| (s.clone(), None)).collect(),
+            };
+            let to = targets
+                .into_iter()
+                .map(|(state, label)| {
+                    let lacks = e
+                        .fields
+                        .iter()
+                        .filter(|x| x.required_in.contains(&state) && norm(f.get(&x.name)).is_none())
+                        .map(|x| x.name.clone())
+                        .collect();
+                    (state, label, lacks)
+                })
+                .collect();
+            out.push(Next { field: m.field.clone(), from, to });
+        }
+        Ok(out)
+    }
+}
+
+fn matches(v: Option<&Value>, p: &Pred) -> bool {
+    let v = norm(v);
+    match p {
+        Pred::Missing => v.is_none(),
+        Pred::In(vals) => v.is_some_and(|v| vals.contains(v)),
+        Pred::Contains(x) => matches!(v, Some(Value::List(items)) if items.contains(x)),
+        Pred::Range(lo, hi) => v.is_some_and(|v| {
+            lo.as_ref().is_none_or(|lo| cmp_value(v, lo) != Ordering::Less)
+                && hi.as_ref().is_none_or(|hi| cmp_value(v, hi) != Ordering::Greater)
+        }),
+    }
+}

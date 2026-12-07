@@ -1,0 +1,374 @@
+//! The operations (design §8, §4.5, §9, §11) on the neutral store.
+
+mod common;
+
+use std::fs;
+use std::sync::Arc;
+
+use common::{fields, read, s, store, task};
+use flowmark::store::Item;
+use flowmark::{Error, Outcome, Patch, Pred, Query, Store, Value};
+
+fn patch(pairs: &[(&str, Option<Value>)]) -> Patch {
+    pairs.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect()
+}
+
+fn rule(r: flowmark::Result<impl std::fmt::Debug>) -> (String, String) {
+    match r {
+        Err(Error::Invalid { field, rule, .. }) => (field, rule.to_string()),
+        other => panic!("expected invalid, got {other:?}"),
+    }
+}
+
+#[test]
+fn insert_and_get() {
+    let (dir, st) = store();
+    let mut f = task("Write the parser");
+    f.insert("points".into(), Value::Int(3));
+    f.insert("tags".into(), Value::List(vec![s("io")]));
+    assert_eq!(st.insert("task", Some("T1"), f).unwrap(), "T1");
+    // the start state is filled because there is one start, and the rank is the first one
+    assert_eq!(
+        read(dir.path(), "tasks/T1.md"),
+        "---\nstate: open\npoints: 3\ntags: [io]\nrank: i\n---\n\n# Write the parser\n"
+    );
+    let r = st.get("task", "T1").unwrap();
+    assert_eq!(r.fields["state"], s("open"));
+    st.insert("task", Some("T2"), task("Second")).unwrap();
+    assert_eq!(st.get("task", "T2").unwrap().fields["rank"], s("r"), "after the last rank");
+    assert!(matches!(st.get("task", "T3"), Err(Error::NotFound { .. })));
+    assert!(matches!(st.get("task", "t1"), Err(Error::NotFound { .. })), "exact case only");
+    assert!(matches!(st.get("task", "../x"), Err(Error::Invalid { rule: "key_syntax", .. })));
+}
+
+#[test]
+fn insert_refusals() {
+    let (_dir, st) = store();
+    st.insert("task", Some("T1"), task("a")).unwrap();
+    assert_eq!(rule(st.insert("task", Some("T1"), task("b"))), ("id".into(), "unique".into()));
+    assert_eq!(rule(st.insert("task", Some("t1"), task("b"))), ("id".into(), "unique".into()), "case-insensitive");
+    assert_eq!(rule(st.insert("task", Some("con.x"), task("b"))), ("id".into(), "key_reserved".into()));
+    assert_eq!(rule(st.insert("task", None, task("b"))), ("id".into(), "required".into()));
+    assert_eq!(rule(st.insert("note", Some("x"), fields(&[("body", s("b"))]))), ("id".into(), "key_generated".into()));
+    assert_eq!(rule(st.insert("task", Some("T2"), fields(&[]))), ("title".into(), "required".into()));
+    let mut f = task("b");
+    f.insert("state".into(), s("done"));
+    assert_eq!(rule(st.insert("task", Some("T2"), f)), ("state".into(), "start".into()));
+    let mut f = task("b");
+    f.insert("colour".into(), s("red"));
+    assert_eq!(rule(st.insert("task", Some("T2"), f)), ("colour".into(), "unknown_field".into()));
+    let mut f = task("b");
+    f.insert("due".into(), s("2026-02-30"));
+    assert_eq!(rule(st.insert("task", Some("T2"), f)), ("due".into(), "date".into()));
+    let mut f = task("two\nlines");
+    f.insert("points".into(), Value::Int(1));
+    assert_eq!(rule(st.insert("task", Some("T2"), f)), ("title".into(), "multiline".into()));
+    // a section text that would read back as two sections
+    let mut f = task("b");
+    f.insert("note".into(), s("text\n\n## Evidence\n\nfake"));
+    assert_eq!(rule(st.insert("task", Some("T2"), f)), ("note".into(), "not_representable".into()));
+    let mut f = task("b");
+    f.insert("parent".into(), s("T9"));
+    assert!(matches!(st.insert("task", Some("T2"), f), Err(Error::Dangling { target, .. }) if target == "T9"));
+    let mut f = task("b");
+    f.insert("slug".into(), s("x"));
+    st.insert("task", Some("T2"), f.clone()).unwrap();
+    assert_eq!(rule(st.insert("task", Some("T3"), f)), ("slug".into(), "unique".into()));
+    assert!(matches!(st.insert("thing", Some("T3"), task("b")), Err(Error::Invalid { rule: "unknown_entity", .. })));
+}
+
+#[test]
+fn timekeys_and_unique_references() {
+    let (dir, st) = store();
+    let n = st.insert("note", None, fields(&[("body", s("hello"))])).unwrap();
+    assert!(flowmark::key::is_timekey(&n), "{n}");
+    let rel = format!("notes/{}/{}/{n}.md", &n[0..4], &n[4..6]);
+    assert_eq!(read(dir.path(), &rel), "## Body\n\nhello\n");
+    let mut f = task("a");
+    f.insert("pinned".into(), s(&n));
+    st.insert("task", Some("T1"), f.clone()).unwrap();
+    assert_eq!(rule(st.insert("task", Some("T2"), f)), ("pinned".into(), "unique".into()), "o| holds one record");
+}
+
+#[test]
+fn transitions_and_invariants() {
+    let (_dir, st) = store();
+    st.insert("task", Some("T1"), task("a")).unwrap();
+    let to = |state: &str| patch(&[("state", Some(s(state)))]);
+    match st.update("task", "T1", &to("done"), &Patch::new()) {
+        Err(Error::Transition { from, to, allowed, .. }) => {
+            assert_eq!((from.as_str(), to.as_str(), allowed), ("open", "done", vec!["active".to_string()]));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(st.update("task", "T1", &to("active"), &Patch::new()).unwrap(), Outcome::Changed);
+    assert_eq!(rule(st.update("task", "T1", &to("done"), &Patch::new())), ("evidence".into(), "required_in".into()));
+    let done = patch(&[("state", Some(s("done"))), ("evidence", Some(s("the run passed")))]);
+    assert_eq!(st.update("task", "T1", &done, &Patch::new()).unwrap(), Outcome::Changed);
+    // done is final: no edge leaves it
+    assert!(
+        matches!(st.update("task", "T1", &to("open"), &Patch::new()), Err(Error::Transition { allowed, .. }) if allowed.is_empty())
+    );
+    // a state field cannot lose its value
+    assert_eq!(
+        rule(st.update("task", "T1", &patch(&[("state", None)]), &Patch::new())),
+        ("state".into(), "required".into())
+    );
+}
+
+#[test]
+fn next_lists_moves_and_their_needs() {
+    let (_dir, st) = store();
+    st.insert("task", Some("T1"), task("a")).unwrap();
+    st.update("task", "T1", &patch(&[("state", Some(s("active")))]), &Patch::new()).unwrap();
+    let n = st.next("task", "T1").unwrap();
+    assert_eq!(n.len(), 1);
+    assert_eq!(n[0].from.as_deref(), Some("active"));
+    assert_eq!(
+        n[0].to,
+        vec![
+            ("done".to_string(), None, vec!["evidence".to_string()]),
+            ("open".to_string(), Some("back".to_string()), vec![]),
+        ]
+    );
+}
+
+#[test]
+fn retries_and_conflicts() {
+    let (_dir, st) = store();
+    st.insert("task", Some("T1"), task("a")).unwrap();
+    let p = patch(&[("state", Some(s("active")))]);
+    let exp = patch(&[("state", Some(s("open")))]);
+    assert_eq!(st.update("task", "T1", &p, &exp).unwrap(), Outcome::Changed);
+    // the same call again, its answer lost: the patch is already there
+    assert_eq!(st.update("task", "T1", &p, &exp).unwrap(), Outcome::Unchanged);
+    // a stale expectation for another change is a conflict
+    let p2 = patch(&[("points", Some(Value::Int(2)))]);
+    match st.update("task", "T1", &p2, &exp) {
+        Err(Error::Conflict { field, expected, actual, .. }) => {
+            assert_eq!((field.as_str(), expected, actual), ("state", Some(s("open")), Some(s("active"))));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        rule(st.update("task", "T1", &patch(&[("id", Some(s("x")))]), &Patch::new())),
+        ("id".into(), "key_immutable".into())
+    );
+}
+
+#[test]
+fn update_keeps_a_concurrent_hand_edit() {
+    let (dir, st) = store();
+    st.insert("task", Some("T1"), task("a")).unwrap();
+    // a person changes another field between the caller's read and its update
+    let p = dir.path().join("tasks/T1.md");
+    fs::write(&p, read(dir.path(), "tasks/T1.md").replace("# a", "# a, renamed")).unwrap();
+    st.update("task", "T1", &patch(&[("points", Some(Value::Int(5)))]), &Patch::new()).unwrap();
+    let f = st.get("task", "T1").unwrap().fields;
+    assert_eq!((f["title"].clone(), f["points"].clone()), (s("a, renamed"), Value::Int(5)));
+    // a file that does not read is not overwritten
+    fs::write(&p, "---\ncolour: red\n---\n").unwrap();
+    assert!(matches!(
+        st.update("task", "T1", &patch(&[("points", Some(Value::Int(6)))]), &Patch::new()),
+        Err(Error::Malformed { rule: "undeclared_field", .. })
+    ));
+    assert_eq!(read(dir.path(), "tasks/T1.md"), "---\ncolour: red\n---\n");
+}
+
+#[test]
+fn delete_restricts_and_cleans_folders() {
+    let (dir, st) = store();
+    st.insert("task", Some("T1"), task("parent")).unwrap();
+    let mut f = task("child");
+    f.insert("parent".into(), s("T1"));
+    st.insert("task", Some("T2"), f).unwrap();
+    let n = st.insert("note", None, fields(&[("body", s("b"))])).unwrap();
+    st.update("task", "T1", &patch(&[("notes", Some(Value::List(vec![s(&n)])))]), &Patch::new()).unwrap();
+    match st.delete("task", "T1", &Patch::new()) {
+        Err(Error::Referenced { by, .. }) => {
+            let by: Vec<(String, String, String)> = by.into_iter().map(|r| (r.entity, r.key, r.field)).collect();
+            assert_eq!(by, vec![("task".into(), "T2".into(), "parent".into())]);
+        }
+        other => panic!("{other:?}"),
+    }
+    match st.delete("note", &n, &Patch::new()) {
+        Err(Error::Referenced { by, .. }) => assert_eq!((by[0].key.as_str(), by[0].field.as_str()), ("T1", "notes")),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(st.delete("task", "T2", &patch(&[("state", Some(s("done")))])), Err(Error::Conflict { .. })));
+    st.delete("task", "T2", &patch(&[("state", Some(s("open")))])).unwrap();
+    st.delete("task", "T1", &Patch::new()).unwrap();
+    st.delete("note", &n, &Patch::new()).unwrap();
+    assert!(matches!(st.delete("task", "T1", &Patch::new()), Err(Error::NotFound { .. })));
+    // the emptied date folders of the note went with it; the collection folder stays
+    assert!(dir.path().join("notes").exists());
+    assert_eq!(fs::read_dir(dir.path().join("notes")).unwrap().count(), 0);
+}
+
+fn keys(items: &[Item]) -> Vec<&str> {
+    items.iter().map(|i| i.key.as_str()).collect()
+}
+
+#[test]
+fn list_filters_orders_and_pages() {
+    let (dir, st) = store();
+    for (k, points, tags) in
+        [("A", Some(3), vec!["x"]), ("B", None, vec![]), ("C", Some(1), vec!["x", "y"]), ("D", Some(2), vec!["y"])]
+    {
+        let mut f = task(k);
+        if let Some(p) = points {
+            f.insert("points".into(), Value::Int(p));
+        }
+        f.insert("tags".into(), Value::List(tags.into_iter().map(s).collect()));
+        st.insert("task", Some(k), f).unwrap();
+    }
+    let q = |filter: Vec<(&str, Pred)>, order: Option<(&str, bool)>, offset, limit| Query {
+        filter: filter.into_iter().map(|(k, p)| (k.to_string(), p)).collect(),
+        order: order.map(|(k, d)| (k.to_string(), d)),
+        offset,
+        limit,
+    };
+    let page = st.list("task", &q(vec![], None, 0, 10)).unwrap();
+    assert_eq!((keys(&page.items), page.has_more), (vec!["A", "B", "C", "D"], false));
+    let page = st.list("task", &q(vec![], None, 1, 2)).unwrap();
+    assert_eq!((keys(&page.items), page.has_more), (vec!["B", "C"], true));
+    let page = st.list("task", &q(vec![("tags", Pred::Contains(s("x")))], None, 0, 10)).unwrap();
+    assert_eq!(keys(&page.items), ["A", "C"]);
+    let page = st.list("task", &q(vec![("points", Pred::Missing)], None, 0, 10)).unwrap();
+    assert_eq!(keys(&page.items), ["B"]);
+    let page = st.list("task", &q(vec![("points", Pred::Range(Some(Value::Int(2)), None))], None, 0, 10)).unwrap();
+    assert_eq!(keys(&page.items), ["A", "D"]);
+    let page =
+        st.list("task", &q(vec![("points", Pred::In(vec![Value::Int(1), Value::Int(3)]))], None, 0, 10)).unwrap();
+    assert_eq!(keys(&page.items), ["A", "C"]);
+    // no value goes last in both directions
+    let page = st.list("task", &q(vec![], Some(("points", true)), 0, 10)).unwrap();
+    assert_eq!(keys(&page.items), ["A", "D", "C", "B"]);
+    let page = st.list("task", &q(vec![], Some(("points", false)), 0, 10)).unwrap();
+    assert_eq!(keys(&page.items), ["C", "D", "A", "B"]);
+    let page = st.list("task", &q(vec![], Some(("rank", false)), 2, 1)).unwrap();
+    assert_eq!((keys(&page.items), page.has_more), (vec!["C"], true));
+    // refused queries
+    assert!(st.list("task", &q(vec![("title", Pred::Missing)], None, 0, 1)).is_err(), "a placed field is not indexed");
+    assert!(st.list("task", &q(vec![("points", Pred::Contains(Value::Int(1)))], None, 0, 1)).is_err());
+    assert!(st.list("task", &q(vec![("urgent", Pred::Range(None, None))], None, 0, 1)).is_err());
+    // a file that does not read keeps its place, as an error
+    fs::write(dir.path().join("tasks/B.md"), "---\nnope\n---\n").unwrap();
+    let page = st.list("task", &q(vec![], None, 0, 10)).unwrap();
+    assert_eq!(keys(&page.items), ["A", "B", "C", "D"]);
+    assert!(matches!(page.items[1].record, Err(Error::Malformed { .. })));
+}
+
+#[test]
+fn key_order_walk_matches_the_index() {
+    let (_dir, st) = store();
+    let mut made = Vec::new();
+    for i in 0..25 {
+        made.push(st.insert("note", None, fields(&[("body", s(&format!("n{i}")))])).unwrap());
+    }
+    made.sort();
+    let mut walked = Vec::new();
+    let mut offset = 0;
+    loop {
+        let page = st.list("note", &Query { offset, limit: 7, ..Default::default() }).unwrap();
+        walked.extend(page.items.iter().map(|i| i.key.clone()));
+        offset += 7;
+        if !page.has_more {
+            break;
+        }
+    }
+    assert_eq!(walked, made);
+    // the same order through the index (an order on the key's own field is not offered, so filter on nothing
+    // but force the index with an always-true range on another entity is not possible: compare with the index)
+    let ix = st.index(st.schema.entity("note").unwrap()).unwrap();
+    assert_eq!(ix.entries.keys().cloned().collect::<Vec<_>>(), made);
+}
+
+#[test]
+fn concurrent_writers_take_turns() {
+    let (dir, st) = store();
+    let root = Arc::new(dir.path().to_path_buf());
+    drop(st);
+    // eight writers race for one key: exactly one wins
+    let handles: Vec<_> = (0..8)
+        .map(|i| {
+            let root = Arc::clone(&root);
+            std::thread::spawn(move || {
+                Store::open(&*root).unwrap().insert("task", Some("T1"), task(&format!("w{i}"))).is_ok()
+            })
+        })
+        .collect();
+    let won: usize = handles.into_iter().map(|h| usize::from(h.join().unwrap())).sum();
+    assert_eq!(won, 1);
+    // eight writers race for one unique value under different keys: exactly one wins
+    let handles: Vec<_> = (0..8)
+        .map(|i| {
+            let root = Arc::clone(&root);
+            std::thread::spawn(move || {
+                let mut f = task("x");
+                f.insert("slug".into(), s("same"));
+                Store::open(&*root).unwrap().insert("task", Some(&format!("U{i}")), f).is_ok()
+            })
+        })
+        .collect();
+    let won: usize = handles.into_iter().map(|h| usize::from(h.join().unwrap())).sum();
+    assert_eq!(won, 1);
+    // eight writers append ranks: every rank distinct
+    let handles: Vec<_> = (0..8)
+        .map(|i| {
+            let root = Arc::clone(&root);
+            std::thread::spawn(move || {
+                Store::open(&*root).unwrap().insert("task", Some(&format!("R{i}")), task("r")).unwrap()
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let st = Store::open(&*root).unwrap();
+    let ix = st.index(st.schema.entity("task").unwrap()).unwrap();
+    let ranks: std::collections::HashSet<String> = ix
+        .entries
+        .values()
+        .map(|x| match &x.front.as_ref().unwrap()["rank"] {
+            Value::Str(r) => r.clone(),
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(ranks.len(), ix.entries.len());
+}
+
+#[test]
+fn a_crashed_writer_leaves_nothing_behind() {
+    let (dir, st) = store();
+    st.insert("task", Some("T1"), task("a")).unwrap();
+    // what a writer that died between its temporary file and its rename leaves
+    let tmp = dir.path().join(".flowmark/tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    fs::write(tmp.join("999-dead"), "---\nstate: done\n---\n").unwrap();
+    // readers do not see it
+    assert_eq!(keys(&st.list("task", &Query { limit: 10, ..Default::default() }).unwrap().items), ["T1"]);
+    // the next writer, holding the lock, removes it
+    st.update("task", "T1", &patch(&[("points", Some(Value::Int(1)))]), &Patch::new()).unwrap();
+    assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
+    assert_eq!(st.get("task", "T1").unwrap().fields["state"], s("open"));
+}
+
+#[test]
+fn a_read_only_store_reads() {
+    let (dir, st) = store();
+    st.insert("task", Some("T1"), task("a")).unwrap();
+    fs::remove_dir_all(dir.path().join(".flowmark")).unwrap();
+    // `.flowmark` cannot be created where a file holds its name: reads go on without an index, writes are refused
+    fs::write(dir.path().join(".flowmark"), "").unwrap();
+    let st = Store::open(dir.path()).unwrap();
+    assert_eq!(
+        keys(
+            &st.list("task", &Query { order: Some(("rank".into(), false)), limit: 10, ..Default::default() })
+                .unwrap()
+                .items
+        ),
+        ["T1"]
+    );
+    assert!(matches!(st.insert("task", Some("T2"), task("b")), Err(Error::Io { .. })));
+}
