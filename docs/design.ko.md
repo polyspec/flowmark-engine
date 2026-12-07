@@ -20,6 +20,7 @@ markdown 파일을 저장소로 쓰는 레코드 엔진. 순수 Rust이고 SQL �
 - 개정 3 (2026-12-07): 상태 전이(§4.5)와, CLI와 MCP로 노출하는 동작(§8.1)을 더했다.
 - 개정 4 (2026-12-07): 이전 결정(Go flowmark, kit, fsm, DB 관례)에서 온 판정을 문제에서 다시 따졌다. 결과는 §18이다.
 - 개정 5 (2026-12-07): keyvault(같은 사용자의 Rust 프로젝트) 세션과 공통 공학 원칙에 합의했다(§19).
+- 개정 6 (2026-12-07): Rust 구현(§15 1~8단계)에서 정한 것을 반영했다. 임시 파일 위치와 새 레코드의 확정 방식(§9), 잠금 대기(§9), 오류 `argument`와 `migrate`(§8), CLI와 MCP의 JSON 형식(§8.1), `UK`와 `default`의 판정(§4.3), datetime 형식과 표현할 수 없는 값의 거부(§6), 알림으로 갱신하는 색인과 쓰기 검사(§10), 잰 값(§14).
 
 ## 1. 해결하려는 문제
 
@@ -158,6 +159,8 @@ mermaid 11.12.0과 11.17.2 파서로 직접 확인한 결과다(`tests/mermaid/`
 | 관계선의 두 엔티티가 스키마에 있어야 한다. 참조 목록(`}o`)은 유일(`o\|`)일 수 없다. | |
 | 필드 이름은 엔티티 안에서 유일하다(속성과 참조를 합쳐서). | |
 | `was`, `drop`은 이전(§12)에서만 의미가 있고, 적용한 뒤에는 지워도 된다. | |
+| `UK`는 frontmatter 필드에만 붙는다. | 유일성은 색인으로 검사하고, 색인은 frontmatter만 담는다(§10). 긴 본문을 유일한 값으로 쓰는 실제 필요가 없다. |
+| `default`는 그 필드의 frontmatter 형식으로 읽히고 그 필드의 값이어야 한다(enum이면 그 값 중 하나). 참조에는 `default`가 없다. | 잘못된 기본값은 `insert`와 이전 때마다 같은 오류를 낸다. 스키마를 읽을 때 한 번 거부한다. 참조의 기본값은 대상 레코드가 있어야 해서 스키마만으로 판정할 수 없다. |
 
 ### 4.4 경로 템플릿
 
@@ -285,7 +288,7 @@ the parser reads each frontmatter value by its field’s type …
 | real | 왕복이 보장되는 가장 짧은 10진 표기. NaN과 무한대는 거부한다. |
 | bool | `true` 또는 `false` |
 | date | `YYYY-MM-DD` |
-| datetime | `YYYY-MM-DDTHH:MM:SSZ` (UTC) |
+| datetime | `YYYY-MM-DDTHH:MM:SSZ` (UTC). `:`가 있어도 따옴표 없이 쓴다. 형식은 타입이 정한다. |
 | rank | 위의 text와 같다. 타입은 스키마가 정하므로 `029`는 숫자로 읽히지 않는다. |
 | `[T]` | `[a, b, c]`. 각 원소는 T의 형식이다. |
 
@@ -306,6 +309,7 @@ the parser reads each frontmatter value by its field’s type …
   - 표준형이 아닌 파일도 의미가 명확하면 읽는다.
   - 표준형이 아니라는 사실은 `check`가 보고한다.
   - 엔진은 그 레코드를 쓸 때에만 표준형으로 쓰고, 섹션 내용의 바이트는 바꾸지 않는다(K5, K6).
+- **표현할 수 없는 값은 쓰지 않는다.** 엔진은 쓰기 전에 만든 텍스트를 다시 읽어서 같은 필드가 나오는지 확인하고, 아니면 `invalid`(`not_representable`)로 거부한다. 예: 선언된 `## ` 제목 줄을 담은 섹션 값, 양 끝에 빈 줄이 있는 값. 값을 몰래 다듬지 않는다(K6).
 
 ## 7. 수동 순서: rank
 
@@ -359,8 +363,12 @@ store.migrate()?;
 | `dangling` | `key`, `field`, `target` | 없는 레코드를 가리키는 쓰기 |
 | `malformed` | `path`, `line`, `col`, `rule` | 레코드 파일을 읽을 수 없다 |
 | `schema` | `path`, `line`, `col`, `rule` | 스키마나 상태도를 읽을 수 없다 |
-| `locked` | `holder` (이전 계획이면 `migrate`) | 다른 동작이 저장소를 쥐고 있다 |
+| `locked` | `holder` (`migrate`) | 끝나지 않은 이전 계획이 저장소를 쥐고 있다(§12). 쓰기끼리는 잠금을 기다리므로 이 오류가 나지 않는다(§9). |
 | `io` | `path`, `op`, `kind` | 파일 시스템 오류. `kind`는 `std::io::ErrorKind`의 이름이고 원래 오류는 `source()`로만 남는다 |
+| `migrate` | `refusals` (`entity`, `key`, `field`, `rule`의 목록) | 따라올 수 없는 레코드가 있어서 이전을 거부했다(§12) |
+| `argument` | `name`, `rule` | CLI나 MCP 호출의 인자가 없거나 모양이 틀렸다 |
+
+`check`가 보고하는 문제의 코드: `malformed`, `invalid`(`rule`), `key`, `key_case`, `duplicate_key`, `misplaced`, `folder_width`, `dangling`, `unique`, `relative_link`, `not_standard_form`, `symlink`, `unreachable_state`. 보고서의 `head`는 HEAD 비교를 했는지(`compared`, `not_git`, `no_head`, `no_machine`)다.
 
 ### 8.1 CLI와 MCP
 
@@ -380,23 +388,31 @@ store.migrate()?;
 | 종료 코드 | 묶음 |
 |---|---|
 | 0 | 성공(`Unchanged` 포함) |
-| 2 | 인자 오류(CLI 사용법) |
+| 2 | `argument` |
 | 3 | `not_found` |
 | 4 | `conflict` |
-| 5 | 규칙 거부: `transition`, `invalid`, `referenced`, `dangling` |
+| 5 | 규칙 거부: `transition`, `invalid`, `referenced`, `dangling`, `migrate` |
 | 6 | 저장소 결함: `malformed`, `schema` |
 | 7 | `locked` |
 | 8 | `io` |
 | 9 | `check`가 문제를 하나 이상 보고함 |
-- `flowmark mcp`는 stdio로 MCP 서버를 연다. 도구의 입력과 출력은 CLI의 JSON과 같다.
+- **인자는 JSON이다.** 두 얼굴 모두 같은 함수(`api::call`)에 동작 이름과 JSON 객체 하나를 넘긴다. 그래서 동작마다 의미가 하나다.
+  - MCP: 도구 호출의 `arguments`가 그 객체다. 예: `{"entity": "task", "key": "T1", "patch": {"state": "done", "evidence": "…"}, "expected": {"state": "active"}}`
+  - CLI: 엔티티와 키는 위치 인자, 필드 묶음은 JSON 문자열 인자 하나다. 예: `flowmark update task T1 '{"state":"done"}' --expected '{"state":"active"}'`
+  - 값은 스키마 타입으로 읽는다. int와 real은 JSON 수, bool은 JSON 참거짓, 목록은 배열, 나머지는 문자열이다. patch의 `null`은 값을 지운다.
+  - `list`의 `where`는 필드마다 값 하나(같음), `{"in": […]}`, `{"contains": v}`, `{"missing": true}`, `{"min": v, "max": v}` 중 하나다. `order`는 필드 이름, `desc`는 방향이다. `limit`가 없으면 100이다.
+  - 성공하면 결과 JSON을, 실패하면 `{"error": {"code": …, …}}`를 stdout에 쓴다.
+- `flowmark mcp`는 stdio로 MCP 서버를 연다. 한 줄에 JSON-RPC 메시지 하나다. 입력을 기다리는 것은 읽기 호출이 막혀 있다가 깨어나는 것이고, 입력이 끝나면 서버도 끝난다.
 - 두 얼굴은 인자를 API로 옮기기만 한다. 쓰기 로직은 라이브러리에만 있다.
 - `--store <경로>`가 없으면 현재 폴더에서 위로 올라가며 erDiagram이 있는 `index.md`를 찾는다.
 
 ## 9. 쓰기의 원자성과 동시성
 
 - **모든 동작은 파일 하나를 바꾼다(K2).**
-  - 같은 폴더에 `.<이름>.tmp-<무작위>`를 쓰고, fsync하고, rename하고, 폴더를 fsync한다.
-  - Windows에서는 `MoveFileEx(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`를 쓴다.
+  - `.flowmark/tmp/`에 임시 파일을 쓰고, fsync하고, 제자리로 옮기고, 그 폴더를 fsync한다.
+    - 임시 파일을 레코드 폴더가 아니라 `.flowmark/tmp/`에 두는 이유: 크래시 뒤 정리가 저장소 전체가 아니라 폴더 하나를 읽는 일이 되고(K7), 커밋되는 폴더에 찌꺼기가 남지 않는다. `.flowmark/`는 저장소 루트 안이라 같은 파일 시스템이므로 rename이 원자적이다.
+  - 레코드를 고칠 때는 rename으로 바꾼다. 새 레코드는 hard link로 만든다. hard link는 그 이름이 이미 있으면 실패하므로, 사람이 같은 순간에 같은 파일을 만들어도 덮지 않는다(§5의 `create_new`). 그 뒤 임시 파일 이름을 지운다.
+  - Windows: Rust 문서에 따르면 `std::fs::rename`은 `MoveFileExW`를 쓰고, 실패하면 `SetFileInformationByHandle`로 대신하며, 있는 파일을 바꾼다. `MOVEFILE_WRITE_THROUGH`를 쓰는지는 문서에 없어서 확인하지 못했다. 표준 라이브러리로는 폴더를 fsync할 수 없으므로 Windows에서는 그 단계가 없다.
   - 그래서 저널이 필요 없다. 크래시 뒤에 남는 것은 임시 파일뿐이다. Maildir과 같은 방식이다.
   - 남은 임시 파일은 잠금을 쥔 동안에만 지운다. 임시 파일 쓰기도 잠금 안에서만 하므로, 잠금을 쥔 프로세스가 볼 때 남아 있는 임시 파일은 끝나지 못한 쓰기의 것뿐이다.
 - **다대다 관계도 가리키는 쪽 레코드의 목록 필드다.** 관계를 바꾸는 동작이 파일 하나만 바꾼다. 반대 방향은 색인에서 읽는다.
@@ -405,6 +421,7 @@ store.migrate()?;
   - 프로세스가 죽으면 OS가 잠금을 푼다. 그래서 보유자 기록이나 "오래된 잠금" 판정이 필요 없다. 보유자 파일 방식은 죽은 보유자를 추측해야 하고, 그 추측이 틀리면 두 프로세스가 함께 쓴다.
   - 네트워크 파일 시스템의 잠금은 믿을 수 없으므로 지원하지 않는다고 밝힌다.
   - 잠금은 쓰기 동작 하나(검사 → 임시 파일 쓰기 → fsync → rename)에만 잡는다.
+  - 다른 쓰기가 잠금을 쥐고 있으면 OS의 blocking 잠금으로 기다린다. 잠금이 풀리면 OS가 깨운다. 재시도 루프나 시간 제한을 두지 않는다. 쓰기 하나는 짧으므로 기다리는 쪽이 `locked`로 실패하는 것보다 맞다.
   - 읽기 동작(`get`, `list`, `next`, `check`)은 잠금을 잡지 않는다. 파일은 rename으로만 바뀌므로 읽는 쪽은 옛 파일이나 새 파일 하나를 온전히 본다.
   - `.flowmark/`가 없으면 첫 쓰기 동작이 만든다. 만들 수 없으면(읽기 전용 저장소) 쓰기 동작은 `io`로 거부하고, 읽기 동작은 색인을 저장하지 않고 폴더를 직접 읽는다.
   - 유일성 검사와 `expected` 검사가 이 구간 안에서 일어나므로 두 프로세스가 같은 키나 같은 유일한 값을 만들지 못한다.
@@ -422,7 +439,10 @@ store.migrate()?;
   - 열 때 폴더를 훑고 stat을 해서, 크기나 mtime이 다른 파일만 다시 파싱한다.
   - **racy 규칙(git의 racy-git과 같다):** mtime이 색인을 쓴 시각보다 엄밀히 이르지 않은 항목은 내용 해시로 다시 확인한다.
   - 색인이 없거나 깨졌으면 다시 만든다.
-  - 오래 사는 프로세스는 OS 변경 알림으로 다시 훑기를 줄인다. 알림이 넘쳤다는 신호를 받으면 다시 훑는다.
+  - 색인 파일은 JSON이고, 엔티티 스키마의 해시와 엔진 버전이 다르면 버리고 다시 만든다.
+  - 오래 사는 프로세스(`flowmark mcp`)는 시작할 때 OS 변경 알림을 구독하고(구독을 먼저 해서 그 사이의 변경을 놓치지 않는다), 알림이 가리킨 파일만 다시 읽는다. 폴더가 옮겨지거나 지워졌다는 알림은 그 엔티티를 다시 훑는다. 알림이 넘쳤다는 신호와 알림 스트림의 오류는 그 자체가 사건이고, 받으면 전부 다시 훑는다. 폴링하지 않는다.
+  - 그래서 알림으로 갱신하는 색인으로 읽는 동작은 사람의 편집을 알림이 도착한 뒤에 본다.
+  - **쓰기의 검사(유일성, 키의 대소문자 중복, 마지막 rank, 삭제의 역참조)는 알림 색인을 쓰지 않는다.** 잠금을 쥔 채 파일을 직접 본다(저장된 색인 + stat + racy 규칙). 검사 결과가 알림이 언제 도착했는지에 따라 달라지면 안 되기 때문이다.
 - **역참조**(삭제 검사, 반대 방향 조회)도 같은 색인에서 읽는다.
 
 ## 11. 참조
@@ -470,7 +490,21 @@ store.migrate()?;
 
 | 항목 | 정할 것 |
 |---|---|
-| 1만, 10만 파일의 readdir, stat, 파싱 비용 (APFS, ext4, NTFS) | 색인이 필요한 규모 |
+| 1만, 10만 파일의 비용 (ext4, NTFS) | APFS에서는 아래처럼 쟀다. 나머지는 CI 기계에서 잰다. |
+| 쓰기의 O(n) stat | 아래 측정에서 10만 레코드의 `insert`가 0.97초다. 쓰기의 유일성 검사와 마지막 rank가 엔티티의 모든 파일을 stat하기 때문이다. 줄이려면 그 값들을 잠금 아래에서 갱신하는 작은 색인이 필요하다. 그 크기를 언제 감수할지 정할 것 |
+
+**잰 값** (2026-12-07, Apple Silicon 노트북, APFS, release 빌드, 각 줄 한 번 실행한 `/usr/bin/time -p` 실시간. 중립 레코드: note는 timekey와 섹션 하나, task는 frontmatter 3개와 제목)
+
+| 동작 | 1만 | 10만 |
+|---|---|---|
+| `list note`(키 순서, 폴더 이름만 읽음), 첫 페이지 / 마지막 페이지 | 0.06초 / 0.03초 | 0.47초 / 0.15초 |
+| `list task --where`(색인), 저장된 색인 없음 / 있음 | 0.29초 / 0.06초 | 2.40초 / 0.61초 |
+| `get` | 0.00초 | 0.02초 |
+| `insert` | 0.12초 | 0.97초 |
+| `check`(모든 파일을 읽음) | 1.35초 | 13.37초 |
+| 색인 파일 크기(task) | 1.2MB | 12MB |
+
+10만 측정의 note는 한 폴더에 약 8만 개가 들어간 배치였다(3,000 권장을 넘는다). 그래서 첫 페이지 시간에는 큰 폴더 하나를 읽는 비용이 들어 있다.
 | 변경 알림의 플랫폼별 넘침 보고 방식 | 다시 훑는 조건 |
 
 ## 15. 구현 순서
@@ -489,6 +523,12 @@ store.migrate()?;
 | 6 | `check` | 필수: 중립 fixture에 규칙마다 위반을 하나씩 넣은 사례. 선택: 실제 데이터 fixture의 보고 항목(끊긴 참조 2,601건 등)과 일치 |
 | 7 | `migrate` | 단계마다 중단 후 재개 테스트 |
 | 8 | CLI(JSON 출력)와 MCP 서버(§8.1) | 모든 동작을 두 얼굴로 실행하는 시험 |
+
+**상태 (2026-12-07):** 1~8단계를 구현했다. 시험은 `crates/flowmark/tests/`에 있다: `schema`, `codec`, `keys`, `store`, `index`, `check`, `migrate`, `faces`. 실제 데이터 11,325개의 왕복과 두 예제의 스키마는 `--ignored` 선택 시험이다. 확인한 범위는 다음과 같다.
+
+- macOS(aarch64)에서 모든 시험이 통과했다.
+- Linux(x86_64-unknown-linux-gnu)와 Windows(x86_64-pc-windows-msvc)는 `cargo clippy --all-targets -D warnings`로 타입 검사만 통과했다. 실행 시험은 `.github/workflows/ci.yml`의 세 플랫폼 CI가 한다. 아직 원격 저장소가 없어서 돌려 보지 않았다.
+- 시험이 결함을 잡는지는 규칙을 일부러 고장 내서 확인했다: racy 규칙, 전이 검사, 쓰기 잠금, 재시도의 `Unchanged`, 같은 상태로 가는 간선 거부. 모두 시험이 실패했다.
 
 CI는 macOS, Linux, Windows 세 플랫폼에서 돌린다(K8).
 

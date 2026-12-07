@@ -278,3 +278,17 @@ fn real_fixture_schemas_parse() {
         Schema::from_index(&text).unwrap_or_else(|e| panic!("{p}: {e}"));
     }
 }
+
+/// §19 E: the README's schema and its record example read as the README says.
+#[test]
+fn readme_examples_parse() {
+    let doc = include_str!("../../../README.md");
+    let blocks: Vec<&str> = doc.split("```mermaid\n").skip(1).map(|b| b.split("```").next().unwrap_or("")).collect();
+    let index: String = blocks.iter().map(|b| format!("```mermaid\n{b}```\n\n")).collect();
+    let schema = Schema::from_index(&index).unwrap_or_else(|e| panic!("README schema: {e}"));
+    let task = schema.entity("task").unwrap();
+    let record = doc.split("```markdown\n").nth(1).and_then(|b| b.split("```").next()).unwrap();
+    let fields = flowmark::record::parse(task, record).unwrap();
+    assert_eq!(flowmark::record::emit(task, &fields), record);
+    assert!(flowmark::value::validate(&schema, task, &fields).is_empty());
+}

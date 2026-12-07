@@ -1,0 +1,77 @@
+# flowmark-engine
+
+A record store whose records are markdown files and whose schema is a mermaid diagram. People and agents read and
+edit the files; git keeps their history; the engine checks every write against the schema.
+
+[한국어](README.ko.md) · Design: [docs/design.ko.md](docs/design.ko.md)
+
+## A store
+
+A store is a folder whose `index.md` holds one mermaid `erDiagram` block: the schema, which GitHub draws and the
+engine reads. A `stateDiagram-v2` block titled `<entity>.<field>` is the transitions the engine enforces on that
+field.
+
+```mermaid
+erDiagram
+    task {
+        %% file tasks/{id}.md
+        key id PK
+        enum state
+        rank rank
+        text title "heading"
+        text evidence "optional, section Evidence, required in done"
+    }
+    task |o--o{ task : parent
+```
+
+```mermaid
+---
+title: task.state
+---
+stateDiagram-v2
+    [*] --> open
+    open --> active
+    active --> done
+    active --> open : back
+```
+
+Each record is one file, `tasks/T1.md`:
+
+```markdown
+---
+state: active
+rank: r
+parent: T0
+---
+
+# Write the parser
+```
+
+## Use
+
+One executable, two faces; both take and give JSON.
+
+```sh
+flowmark schema
+flowmark insert task '{"title":"Write the parser"}' --key T1
+flowmark get task T1
+flowmark update task T1 '{"state":"active"}' --expected '{"state":"open"}'
+flowmark next task T1          # where the state can go, and what each state requires
+flowmark list task --where '{"state":{"in":["open","active"]}}' --order rank --limit 20
+flowmark delete task T1
+flowmark check                 # every problem of the store; changes nothing
+flowmark migrate [--plan]      # move the records to a changed schema
+flowmark mcp                   # the same operations as an MCP server over stdio
+```
+
+`--store <dir>` names the store; without it the nearest folder above the working one whose `index.md` holds an
+`erDiagram` is used. The exit code groups the errors: 0 success, 2 argument, 3 not found, 4 conflict, 5 refused by
+a rule, 6 a file that does not read, 7 locked by an unfinished migrate, 8 file system, 9 `check` found problems.
+
+## Build
+
+```sh
+cargo build --release   # target/release/flowmark
+cargo test              # the required tests
+cargo test -- --ignored # the optional tests on the real-data copies in examples/, when present
+```
