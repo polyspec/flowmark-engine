@@ -256,3 +256,24 @@ fn real_fixtures_round_trip() {
         assert!(n > 0, "{store:?} holds no record");
     }
 }
+
+#[test]
+fn links_relative_to_a_view() {
+    use flowmark::record::link_from;
+    let cases = [
+        ("CHANGELOG.md", "/docs/spec/x.md#a", "docs/spec/x.md#a"),
+        ("docs/features/v1/features.md", "/docs/spec/x.md", "../../spec/x.md"),
+        ("docs/features/v1/features.md", "/docs/features/v1/notes.md?plain=1#L3", "notes.md?plain=1#L3"),
+        ("docs/features/v1/features.md", "/docs/features/v1/features.md#top", "features.md#top"),
+        ("docs/a.md", "/README.md", "../README.md"),
+        ("docs/a.md", "/docs/", "./"),
+        ("docs/a.md", "/src/", "../src/"),
+        ("a/b/c.md", "/a/b/d/e.md", "d/e.md"),
+        ("a/b/c.md", "https://example.com/x", "https://example.com/x"),
+        ("a/b/c.md", "#frag", "#frag"),
+        ("a/b/c.md", "same.md", "same.md"),
+    ];
+    for (from, link, want) in cases {
+        assert_eq!(link_from(from, link), want, "{from} {link}");
+    }
+}

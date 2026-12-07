@@ -227,3 +227,26 @@ pub fn relative_links(text: &str) -> Vec<String> {
     }
     out
 }
+
+/// A root-relative link (`/docs/x.md#a`, design §6) as a link relative to the document at `from` (a path from the
+/// repository root, `/` separated), for a view that a generator writes (§13). Any other link is returned as it is.
+/// The fragment and query stay; a link to the document itself keeps its file name, so it reads on GitHub too.
+pub fn link_from(from: &str, link: &str) -> String {
+    let Some(target) = link.strip_prefix('/') else { return link.to_string() };
+    let split = target.find(['#', '?']).unwrap_or(target.len());
+    let (path, tail) = target.split_at(split);
+    let from_dirs: Vec<&str> = from.split('/').filter(|s| !s.is_empty()).collect();
+    let from_dirs = &from_dirs[..from_dirs.len().saturating_sub(1)];
+    let parts: Vec<&str> = path.split('/').collect();
+    // the target's folders, without its last part (a file name, or "" for a folder link)
+    let (dirs, last) = parts.split_at(parts.len() - 1);
+    let common = from_dirs.iter().zip(dirs).take_while(|(a, b)| a == b).count();
+    let mut out: Vec<&str> = vec![".."; from_dirs.len() - common];
+    out.extend(&dirs[common..]);
+    out.push(last[0]);
+    let mut rel = out.join("/");
+    if rel.is_empty() {
+        rel.push_str("./");
+    }
+    rel + tail
+}
