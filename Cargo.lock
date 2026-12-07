@@ -128,10 +128,12 @@ name = "flowmark"
 version = "0.0.0"
 dependencies = [
  "getrandom",
+ "libc",
  "notify",
  "proptest",
  "serde_json",
  "tempfile",
+ "windows-sys",
 ]
 
 [[package]]

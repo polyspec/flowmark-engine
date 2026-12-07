@@ -104,21 +104,92 @@ fn make_parents(target: &Path) -> Result<()> {
 }
 
 /// Create `target` with `bytes`; `Ok(false)` when it already exists (also when it differs only in case on a
-/// case-insensitive file system). The hard link is the one step that makes the file appear, whole.
+/// case-insensitive file system). One rename that refuses an existing target makes the file appear, whole.
+///
+/// The rename keeps the file a file of its own name. A hard link, the portable alternative, is not used where the
+/// rename exists: on macOS the removal of a file made by a hard link reaches no change notification (measured,
+/// 2026-12-08), so a watch would keep a removed record. It remains for a file system that refuses the rename.
 pub fn create_new(root: &Path, target: &Path, bytes: &[u8]) -> Result<bool> {
     make_parents(target)?;
     let tmp = write_temp(root, bytes)?;
-    let linked = fs::hard_link(&tmp, target);
-    fs::remove_file(&tmp).map_err(|e| Error::io(&tmp, "remove", e))?;
-    match linked {
+    let moved = match rename_no_replace(&tmp, target) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => match fs::hard_link(&tmp, target) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(Error::io(target, "link", e)),
+        },
+        Err(e) => Err(Error::io(target, "rename", e)),
+    };
+    // the temp file is gone after a rename, and still there after a refusal or a link
+    match fs::remove_file(&tmp) {
         Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
-        Err(e) => return Err(Error::io(target, "link", e)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(Error::io(&tmp, "remove", e)),
     }
-    if let Some(dir) = target.parent() {
-        sync_dir(dir)?;
+    if moved? {
+        if let Some(dir) = target.parent() {
+            sync_dir(dir)?;
+        }
+        return Ok(true);
     }
-    Ok(true)
+    Ok(false)
+}
+
+/// Rename `from` to `to` unless `to` exists. `Unsupported` where the file system cannot.
+#[cfg(target_vendor = "apple")]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both are NUL-terminated paths that live across the call
+    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        return Ok(());
+    }
+    unsupported_as_such(io::Error::last_os_error())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both are NUL-terminated paths that live across the call
+    let r = unsafe {
+        libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE as _)
+    };
+    if r == 0 {
+        return Ok(());
+    }
+    unsupported_as_such(io::Error::last_os_error())
+}
+
+#[cfg(unix)]
+fn unsupported_as_such(e: io::Error) -> io::Result<()> {
+    match e.raw_os_error() {
+        Some(libc::EINVAL | libc::ENOTSUP | libc::ENOSYS) => Err(io::Error::new(io::ErrorKind::Unsupported, e)),
+        _ => Err(e),
+    }
+}
+
+#[cfg(windows)]
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    let (from, to) = (wide(from), wide(to));
+    // without MOVEFILE_REPLACE_EXISTING the move fails on an existing target
+    // SAFETY: both are NUL-terminated wide paths that live across the call
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } != 0 {
+        return Ok(());
+    }
+    Err(io::Error::last_os_error())
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows)))]
+fn rename_no_replace(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Replace (or create) `target` with `bytes` by one rename.

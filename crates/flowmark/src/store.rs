@@ -164,19 +164,34 @@ impl Store {
         let _lock = Lock::acquire(&self.root)?;
         self.not_migrating()?;
         fsio::clean_tmp(&self.root)?;
+        // a watched store's checks look up its cache: first every change before the lock reaches it, once per write
+        self.caught_up()?;
         f()
     }
 
-    /// The index for a read: a watched store answers from its notification-fed cache, which sees a hand edit
-    /// once the OS has delivered its notification.
+    /// Bring a watched store's cache up to now (`Cache::sync`), so that a read sees every change made before it,
+    /// by hand too: an agent that edits a file and then lists sees its edit. Nothing for a store without a watch,
+    /// whose reads stat the files.
+    pub(crate) fn caught_up(&self) -> Result<()> {
+        match self.cache.as_deref() {
+            Some(c) => c.sync(&self.root),
+            None => Ok(()),
+        }
+    }
+
+    /// The index for a read, as of the last `caught_up`: a watched store answers from its notification-fed cache.
     pub fn index(&self, e: &Entity) -> Result<EntityIndex> {
         index::current(&self.root, e, self.cache.as_deref())
     }
 
-    /// The index for a write's checks, under the lock: read from the files (by stat and the racy rule), so that a
-    /// uniqueness or reference check never depends on when a notification arrives.
-    fn index_now(&self, e: &Entity) -> Result<EntityIndex> {
-        index::current(&self.root, e, None)
+    /// Run a write's check on the index as it is now, under the lock. A watched store looks up its cache, which
+    /// `locked` has brought up to the lock by `Cache::sync`; a store without a watch reads the files (by stat and
+    /// the racy rule). Either way the check never depends on when a notification arrives.
+    fn with_index_now<T>(&self, e: &Entity, f: impl FnOnce(&EntityIndex) -> T) -> Result<T> {
+        match self.cache.as_deref() {
+            Some(c) => c.with(&self.root, e, f),
+            None => Ok(f(&index::current(&self.root, e, None)?)),
+        }
     }
 
     /// The path of a record, after checking the key (a key is a file name, so it is checked before any path use).
@@ -196,12 +211,19 @@ impl Store {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(Error::io(&p, "read", err)),
         };
+        // a watched store knows the exact names from its cache; otherwise, or for a name the cache has not seen
+        // yet, the folder is read
+        let known = match self.cache.as_deref() {
+            Some(c) => c.with(&self.root, e, |ix| ix.entries.get(key).is_some_and(|x| x.path == rel))?,
+            None => false,
+        };
         let name = format!("{key}.md");
         let dir = p.parent().unwrap_or(&self.root);
-        let exact = fs::read_dir(dir)
-            .map_err(|err| Error::io(dir, "read_dir", err))?
-            .filter_map(|x| x.ok())
-            .any(|x| x.file_name().to_str() == Some(name.as_str()));
+        let exact = known
+            || fs::read_dir(dir)
+                .map_err(|err| Error::io(dir, "read_dir", err))?
+                .filter_map(|x| x.ok())
+                .any(|x| x.file_name().to_str() == Some(name.as_str()));
         if !exact {
             return Ok(None);
         }
@@ -223,6 +245,7 @@ impl Store {
 
     pub fn get(&self, entity: &str, key: &str) -> Result<Record> {
         self.not_migrating()?;
+        self.caught_up()?;
         let e = self.entity(entity)?;
         Ok(Record { key: key.to_string(), fields: self.read_fields(e, key)? })
     }
@@ -247,18 +270,16 @@ impl Store {
     }
 
     /// Refuse a value of a `UK` field or a unique reference (`o|`) that another record holds.
-    /// The index of a write's checks, read at most once per write and only when a check needs it.
-    fn index_once<'a>(&self, e: &Entity, slot: &'a mut Option<EntityIndex>) -> Result<&'a EntityIndex> {
-        if slot.is_none() {
-            *slot = Some(self.index_now(e)?);
-        }
-        Ok(slot.get_or_insert_default())
-    }
-
     /// Whether a record whose key equals `key` but for ASCII case exists where the template would put it. Only the
     /// folders on that path are read: a key's case variants differ from it in the path only by case, since the path
     /// is the key's slices, its bucket (letters, then digits) and literal text (§4.4).
     fn key_taken(&self, e: &Entity, key: &str) -> Result<bool> {
+        // a watched store looks the folded key up: the index holds the key of every record file in the entity's
+        // folder, so this finds what the folders on the path would, and a case variant held elsewhere besides
+        if self.cache.is_some() {
+            let folded = key.to_ascii_lowercase();
+            return self.with_index_now(e, |ix| ix.lookup.folded.contains_key(&folded));
+        }
         let Some(rel) = e.file.path_of(key) else { return Ok(false) };
         let segs: Vec<&str> = rel.split('/').collect();
         let mut dirs = vec![self.root.clone()];
@@ -286,37 +307,26 @@ impl Store {
         Ok(false)
     }
 
-    fn check_unique(
-        &self,
-        e: &Entity,
-        key: &str,
-        f: &Fields,
-        only: Option<&[String]>,
-        slot: &mut Option<EntityIndex>,
-    ) -> Result<()> {
-        let uniq: Vec<_> = e
+    fn check_unique(&self, e: &Entity, key: &str, f: &Fields, only: Option<&[String]>) -> Result<()> {
+        let uniq: Vec<(&str, String)> = e
             .fields
             .iter()
             .filter(|x| x.unique && x.place == Place::Front)
             .filter(|x| only.is_none_or(|o| o.contains(&x.name)))
-            .filter(|x| norm(f.get(&x.name)).is_some())
+            .filter_map(|x| Some((x.name.as_str(), index::unique_value(f.get(&x.name))?)))
             .collect();
         if uniq.is_empty() {
             return Ok(());
         }
-        let ix = self.index_once(e, slot)?;
-        for (k, entry) in &ix.entries {
-            let Ok(other) = &entry.front else { continue };
-            if k == key {
-                continue;
-            }
-            for x in &uniq {
-                if norm(other.get(&x.name)) == norm(f.get(&x.name)) {
-                    return Err(invalid(key, &x.name, "unique"));
-                }
-            }
+        let taken = self.with_index_now(e, |ix| {
+            uniq.iter().find(|(name, v)| {
+                ix.lookup.unique.get(*name).and_then(|m| m.get(v)).is_some_and(|keys| keys.iter().any(|k| k != key))
+            })
+        })?;
+        match taken {
+            Some((name, _)) => Err(invalid(key, name, "unique")),
+            None => Ok(()),
         }
-        Ok(())
     }
 
     /// Refuse a reference to a record that does not exist (§11). `before` holds the values already stored, which
@@ -381,23 +391,14 @@ impl Store {
             (KeyKind::Time, None) => {}
         }
         self.locked(|| {
-            let mut slot = None;
             let rank = e.fields.iter().find(|f| f.ty == Type::Rank);
             if let Some(r) = rank.filter(|r| !fields.contains_key(&r.name)) {
-                let ix = self.index_once(e, &mut slot)?;
-                let last = ix
-                    .entries
-                    .values()
-                    .filter_map(|x| match x.front.as_ref().ok()?.get(&r.name)? {
-                        Value::Str(s) if key::is_rank(s) => Some(s.clone()),
-                        _ => None,
-                    })
-                    .max();
+                let last = self.with_index_now(e, |ix| ix.last_rank().map(str::to_string))?;
                 let v = key::rank_between(last.as_deref(), None).ok_or_else(|| invalid(shown, &r.name, "rank"))?;
                 fields.insert(r.name.clone(), Value::Str(v));
             }
             let text = self.render(e, shown, &fields)?;
-            self.check_unique(e, shown, &fields, None, &mut slot)?;
+            self.check_unique(e, shown, &fields, None)?;
             self.check_refs(e, shown, &fields, None)?;
             match key {
                 Some(k) => {
@@ -476,7 +477,7 @@ impl Store {
             }
             let text = self.render(e, key, &new)?;
             let changed: Vec<String> = patch.keys().cloned().collect();
-            self.check_unique(e, key, &new, Some(&changed), &mut None)?;
+            self.check_unique(e, key, &new, Some(&changed))?;
             self.check_refs(e, key, &new, Some(&cur))?;
             let (_, p) = self.path_of(e, key)?;
             fsio::replace(&self.root, &p, text.as_bytes())?;
@@ -492,20 +493,13 @@ impl Store {
             if fields.is_empty() {
                 continue;
             }
-            let ix = self.index_now(x)?;
-            for (k, entry) in &ix.entries {
-                let Ok(front) = &entry.front else { continue };
+            self.with_index_now(x, |ix| {
                 for f in &fields {
-                    let hit = match front.get(&f.name) {
-                        Some(Value::Str(s)) => s == key,
-                        Some(Value::List(v)) => v.iter().any(|v| matches!(v, Value::Str(s) if s == key)),
-                        _ => false,
-                    };
-                    if hit {
+                    for k in ix.lookup.refs.get(&f.name).and_then(|m| m.get(key)).into_iter().flatten() {
                         by.push(Referrer { entity: x.name.clone(), key: k.clone(), field: f.name.clone() });
                     }
                 }
-            }
+            })?;
         }
         Ok(by)
     }
@@ -614,6 +608,7 @@ impl Store {
     /// A page of records (§8): filter and order on frontmatter fields, `has_more` from one record more.
     pub fn list(&self, entity: &str, q: &Query) -> Result<Page> {
         self.not_migrating()?;
+        self.caught_up()?;
         let e = self.entity(entity)?;
         for (name, pred) in &q.filter {
             let f =
@@ -667,6 +662,7 @@ impl Store {
     /// Where each state field of a record can go, and what each state requires that the record lacks (§4.5).
     pub fn next(&self, entity: &str, key: &str) -> Result<Vec<Next>> {
         self.not_migrating()?;
+        self.caught_up()?;
         let e = self.entity(entity)?;
         let f = self.read_fields(e, key)?;
         let mut out = Vec::new();

@@ -48,48 +48,115 @@ fn op() -> impl Strategy<Value = Op> {
         (0u8..6, any::<i64>()).prop_map(|(k, p)| Op::Insert(k, p)),
         (0u8..6, any::<i64>()).prop_map(|(k, p)| Op::Update(k, p)),
         (0u8..6).prop_map(Op::Delete),
-        (0u8..6, "(---\nstate: open\n---\n\n)?# [a-z]{1,8}\n").prop_map(|(k, t)| Op::HandWrite(k, t)),
+        (0u8..6, "(---\nstate: open\n(slug: s[0-2]\n)?(rank: [a-c]\n)?(parent: T[0-5]\n)?---\n\n)?# [a-z]{1,8}\n")
+            .prop_map(|(k, t)| Op::HandWrite(k, t)),
         (0u8..6).prop_map(Op::HandRemove),
     ]
+}
+
+/// Apply one operation, by the engine through `st` or by hand in `root`.
+fn apply(st: &Store, root: &std::path::Path, o: Op) {
+    let key = |k: u8| format!("T{k}");
+    let _ = match o {
+        Op::Insert(k, p) => {
+            let mut f = task("t");
+            f.insert("points".into(), Value::Int(p));
+            f.insert("slug".into(), s(&format!("s{}", p.rem_euclid(3))));
+            if p % 2 == 0 {
+                f.insert("parent".into(), s(&key((p.rem_euclid(6)) as u8)));
+            }
+            st.insert("task", Some(&key(k)), f).map(|_| ())
+        }
+        Op::Update(k, p) => {
+            let patch: Patch = [
+                ("points".to_string(), Some(Value::Int(p))),
+                ("slug".to_string(), (p % 2 == 0).then(|| s(&format!("s{}", p.rem_euclid(3))))),
+            ]
+            .into();
+            st.update("task", &key(k), &patch, &Patch::new()).map(|_| ())
+        }
+        Op::Delete(k) => st.delete("task", &key(k), &Patch::new()),
+        Op::HandWrite(k, t) => {
+            fs::create_dir_all(root.join("tasks")).unwrap();
+            fs::write(root.join(format!("tasks/{}.md", key(k))), t).unwrap();
+            Ok(())
+        }
+        Op::HandRemove(k) => {
+            let _ = fs::remove_file(root.join(format!("tasks/{}.md", key(k))));
+            Ok(())
+        }
+    };
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(24))]
 
     /// The saved index, kept by the stat and racy rules through writes by the engine and by hand, is the index a
-    /// scan from nothing builds.
+    /// scan from nothing builds, its lookups included.
     #[test]
     fn index_equals_a_fresh_scan(ops in proptest::collection::vec(op(), 1..25)) {
         let (dir, st) = store();
         let e = st.schema.entity("task").unwrap().clone();
         for o in ops {
-            let key = |k: u8| format!("T{k}");
-            let _ = match o {
-                Op::Insert(k, p) => {
-                    let mut f = task("t");
-                    f.insert("points".into(), Value::Int(p));
-                    st.insert("task", Some(&key(k)), f).map(|_| ())
-                }
-                Op::Update(k, p) => {
-                    let patch: Patch = [("points".to_string(), Some(Value::Int(p)))].into();
-                    st.update("task", &key(k), &patch, &Patch::new()).map(|_| ())
-                }
-                Op::Delete(k) => st.delete("task", &key(k), &Patch::new()),
-                Op::HandWrite(k, t) => {
-                    fs::create_dir_all(dir.path().join("tasks")).unwrap();
-                    fs::write(dir.path().join(format!("tasks/{}.md", key(k))), t).unwrap();
-                    Ok(())
-                }
-                Op::HandRemove(k) => {
-                    let _ = fs::remove_file(dir.path().join(format!("tasks/{}.md", key(k))));
-                    Ok(())
-                }
-            };
+            apply(&st, dir.path(), o);
             let kept = st.index(&e).unwrap();
             let fresh = index::scan(dir.path(), &e, None).unwrap();
             prop_assert_eq!(&kept.entries, &fresh.entries);
+            prop_assert_eq!(&kept.lookup, &fresh.lookup);
         }
     }
+
+    /// The same through a watch: after `sync`, the cache kept by notifications alone equals a fresh scan.
+    #[test]
+    fn the_watched_index_equals_a_fresh_scan(ops in proptest::collection::vec(op(), 1..25)) {
+        let (dir, _) = store();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let watch = Watch::start(&root).unwrap();
+        let ws = Store::open_watched(&root, watch.cache.clone()).unwrap();
+        let e = ws.schema.entity("task").unwrap().clone();
+        for o in ops {
+            apply(&ws, &root, o);
+            watch.cache.sync(&root).unwrap();
+            let kept = ws.index(&e).unwrap();
+            let fresh = index::scan(&root, &e, None).unwrap();
+            prop_assert_eq!(&kept.entries, &fresh.entries);
+            prop_assert_eq!(&kept.lookup, &fresh.lookup);
+        }
+    }
+}
+
+/// A hand edit just before a write of a watched store: the write's checks see it without waiting for anything
+/// but the notifications (`Cache::sync`).
+#[test]
+fn a_watched_write_sees_the_hand_edit_before_it() {
+    let (dir, st) = store();
+    st.insert("task", Some("T1"), task("one")).unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let watch = Watch::start(&root).unwrap();
+    let ws = Store::open_watched(&root, watch.cache.clone()).unwrap();
+    ws.index(ws.schema.entity("task").unwrap()).unwrap();
+    for i in 0..20 {
+        fs::write(
+            root.join(format!("tasks/H{i}.md")),
+            format!("---\nstate: open\nslug: u{i}\nrank: r\nparent: T1\n---\n\n# x\n"),
+        )
+        .unwrap();
+        let mut f = task("t");
+        f.insert("slug".into(), s(&format!("u{i}")));
+        let err = ws.insert("task", Some(&format!("N{i}")), f).unwrap_err();
+        assert_eq!(err.code(), "invalid", "{err:?}");
+    }
+    // a key equal but for case, written by hand in another folder of the entity
+    fs::create_dir_all(root.join("tasks/b")).unwrap();
+    fs::write(root.join("tasks/b/k1.md"), "---\nstate: open\nrank: r\n---\n\n# x\n").unwrap();
+    let err = ws.insert("task", Some("K1"), task("t")).unwrap_err();
+    assert_eq!(err.code(), "invalid", "{err:?}");
+    let err = ws.delete("task", "T1", &Patch::new()).unwrap_err();
+    assert_eq!(err.code(), "referenced", "{err:?}");
+    // the last rank by hand is the one the next insert follows
+    fs::write(root.join("tasks/Z.md"), "---\nstate: open\nrank: y\n---\n\n# x\n").unwrap();
+    ws.insert("task", Some("Z2"), task("t")).unwrap();
+    assert_eq!(ws.get("task", "Z2").unwrap().fields["rank"], s("z"));
 }
 
 #[test]

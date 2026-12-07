@@ -7,9 +7,10 @@
 //! (`Watch`) and reads again only the paths they name; a notification that events were lost is itself an event,
 //! and its consumer reads the whole tree again.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,8 +19,8 @@ use serde_json::{Value as Json, json};
 use crate::error::{Error, Result};
 use crate::fsio::{self, STATE_DIR};
 use crate::record::{self, Malformed};
-use crate::schema::{Entity, Place};
-use crate::value::{self, Fields};
+use crate::schema::{Entity, Place, Type};
+use crate::value::{self, Fields, Value};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
@@ -41,6 +42,110 @@ pub struct EntityIndex {
     /// Files whose key another file already holds: `(key, path)`.
     pub duplicates: Vec<(String, String)>,
     pub symlinks: Vec<String>,
+    /// Derived from `entries`, for the write checks: each a single lookup instead of a pass over the entries.
+    pub lookup: Lookup,
+}
+
+/// The values the write checks look up (§8, §11), kept with the entries they come from.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Lookup {
+    /// `UK` field → value (as JSON) → the keys that hold it.
+    pub unique: HashMap<String, HashMap<String, BTreeSet<String>>>,
+    /// reference field → target key → the keys that point at it.
+    pub refs: HashMap<String, HashMap<String, BTreeSet<String>>>,
+    /// rank value → how many records hold it; the last is the greatest.
+    pub ranks: BTreeMap<String, usize>,
+    /// key in ASCII lower case → how many keys fold to it.
+    pub folded: HashMap<String, usize>,
+}
+
+/// A frontmatter value as it is compared for uniqueness: an empty list is no value.
+pub fn unique_value(v: Option<&Value>) -> Option<String> {
+    v.filter(|v| !matches!(v, Value::List(x) if x.is_empty())).map(|v| value::to_json(v).to_string())
+}
+
+/// The keys a reference value names.
+pub fn ref_targets(v: Option<&Value>) -> Vec<&str> {
+    match v {
+        Some(Value::Str(s)) => vec![s.as_str()],
+        Some(Value::List(v)) => {
+            v.iter().filter_map(|x| if let Value::Str(s) = x { Some(s.as_str()) } else { None }).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+impl EntityIndex {
+    fn note(&mut self, e: &Entity, key: &str, entry: &Entry, add: bool) {
+        let folded = key.to_ascii_lowercase();
+        if add {
+            *self.lookup.folded.entry(folded).or_default() += 1;
+        } else if let Some(n) = self.lookup.folded.get_mut(&folded) {
+            *n -= 1;
+            if *n == 0 {
+                self.lookup.folded.remove(&folded);
+            }
+        }
+        let Ok(front) = &entry.front else { return };
+        let set = |m: &mut HashMap<String, HashMap<String, BTreeSet<String>>>, field: &str, v: String| {
+            let by = m.entry(field.to_string()).or_default();
+            if add {
+                by.entry(v).or_default().insert(key.to_string());
+            } else if let Some(keys) = by.get_mut(&v) {
+                keys.remove(key);
+                if keys.is_empty() {
+                    by.remove(&v);
+                }
+                if by.is_empty() {
+                    m.remove(field);
+                }
+            }
+        };
+        for f in e.fields.iter().filter(|f| f.place == Place::Front) {
+            if f.unique
+                && let Some(v) = unique_value(front.get(&f.name))
+            {
+                set(&mut self.lookup.unique, &f.name, v);
+            }
+            if matches!(f.ty, Type::Ref(_)) {
+                for t in ref_targets(front.get(&f.name)) {
+                    set(&mut self.lookup.refs, &f.name, t.to_string());
+                }
+            }
+            if f.ty == Type::Rank
+                && let Some(Value::Str(r)) =
+                    front.get(&f.name).filter(|v| matches!(v, Value::Str(r) if crate::key::is_rank(r)))
+            {
+                if add {
+                    *self.lookup.ranks.entry(r.clone()).or_default() += 1;
+                } else if let Some(n) = self.lookup.ranks.get_mut(r) {
+                    *n -= 1;
+                    if *n == 0 {
+                        self.lookup.ranks.remove(r);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Put `entry` under `key`, returning the entry it replaces.
+    pub fn put(&mut self, e: &Entity, key: String, entry: Entry) -> Option<Entry> {
+        let old = self.take(e, &key);
+        self.note(e, &key, &entry, true);
+        self.entries.insert(key, entry);
+        old
+    }
+
+    pub fn take(&mut self, e: &Entity, key: &str) -> Option<Entry> {
+        let old = self.entries.remove(key)?;
+        self.note(e, key, &old, false);
+        Some(old)
+    }
+
+    /// The greatest rank any record holds.
+    pub fn last_rank(&self) -> Option<&str> {
+        self.lookup.ranks.keys().next_back().map(String::as_str)
+    }
 }
 
 /// FNV-1a, 64 bits: a content hash for the racy rule, not a security hash.
@@ -95,14 +200,14 @@ fn insert(ix: &mut EntityIndex, e: &Entity, key: String, entry: Entry) {
         // two files with one key: the one at the template's path is the record
         Some(old) if old.path != entry.path => {
             if e.file.path_of(&key).as_deref() == Some(entry.path.as_str()) {
-                let old = ix.entries.insert(key.clone(), entry).map(|o| o.path).unwrap_or_default();
+                let old = ix.put(e, key.clone(), entry).map(|o| o.path).unwrap_or_default();
                 ix.duplicates.push((key, old));
             } else {
                 ix.duplicates.push((key, entry.path));
             }
         }
         _ => {
-            ix.entries.insert(key, entry);
+            ix.put(e, key, entry);
         }
     }
 }
@@ -230,7 +335,7 @@ fn from_disk(e: &Entity, j: &Json) -> Option<EntityIndex> {
             hash: x[3].as_str()?.parse().ok()?,
             front,
         };
-        ix.entries.insert(k.clone(), entry);
+        ix.put(e, k.clone(), entry);
     }
     let pairs = |v: &Json| -> Option<Vec<(String, String)>> {
         v.as_array()?.iter().map(|p| Some((p[0].as_str()?.to_string(), p[1].as_str()?.to_string()))).collect()
@@ -266,6 +371,8 @@ struct Dirty {
     /// Events were lost, or the schema file changed: read everything again.
     all: bool,
     paths: HashSet<PathBuf>,
+    /// The cookies of `Cache::sync` whose notification has come.
+    cookies: HashSet<PathBuf>,
 }
 
 /// The in-memory index of a long-lived process, kept current by the OS's change notifications.
@@ -275,13 +382,18 @@ pub struct Cache {
     dirty: Mutex<Dirty>,
     /// Signalled by every notification, for a caller that waits for one.
     noted: Condvar,
+    cookie: AtomicU64,
 }
 
+/// The folder of the cookies of `Cache::sync`.
+const COOKIES: &str = "cookies";
+
 impl Cache {
-    fn note(&self, paths: impl IntoIterator<Item = PathBuf>, rescan: bool) {
+    fn note(&self, paths: impl IntoIterator<Item = PathBuf>, rescan: bool, cookies: Vec<PathBuf>) {
         let mut d = self.dirty.lock().unwrap_or_else(|p| p.into_inner());
         d.all |= rescan;
         d.paths.extend(paths);
+        d.cookies.extend(cookies);
         self.noted.notify_all();
     }
 
@@ -298,11 +410,40 @@ impl Cache {
 
     /// Say that events were lost, as the OS does on an overflow: the next read scans everything again.
     pub fn lost_events(&self) {
-        self.note([], true);
+        self.note([], true, Vec::new());
+    }
+
+    /// Make every change made before this call known to the cache: write a cookie file and wait for its
+    /// notification. A notification stream delivers in order, so the cookie's arrival means every earlier change
+    /// has arrived (the cookie of watchman). A loss of events, which a full read settles, also ends the wait. There
+    /// is no time limit: the cookie's notification is the event, and an error of the stream is reported as a loss.
+    pub fn sync(&self, root: &Path) -> Result<()> {
+        let dir = root.join(STATE_DIR).join(COOKIES);
+        fs::create_dir_all(&dir).map_err(|err| Error::io(&dir, "create_dir", err))?;
+        let n = self.cookie.fetch_add(1, Ordering::Relaxed);
+        let p = dir.join(format!("{}-{n}", std::process::id()));
+        let d = self.dirty.lock().unwrap_or_else(|p| p.into_inner());
+        fs::write(&p, b"").map_err(|err| Error::io(&p, "write", err))?;
+        let mut d = self.noted.wait_while(d, |d| !d.all && !d.cookies.contains(&p)).unwrap_or_else(|p| p.into_inner());
+        d.cookies.remove(&p);
+        drop(d);
+        let _ = fs::remove_file(&p);
+        Ok(())
+    }
+
+    /// Run `f` on the current index of `e`, without copying it.
+    pub fn with<T>(&self, root: &Path, e: &Entity, f: impl FnOnce(&EntityIndex) -> T) -> Result<T> {
+        let ents = self.refreshed(root, e)?;
+        let ix = ents.get(&e.name).unwrap_or_else(|| unreachable!("refreshed holds the entity"));
+        Ok(f(ix))
     }
 
     /// The current index of `e`: the cached one with the notified paths read again, or a full scan.
     pub fn get(&self, root: &Path, e: &Entity) -> Result<EntityIndex> {
+        self.with(root, e, EntityIndex::clone)
+    }
+
+    fn refreshed(&self, root: &Path, e: &Entity) -> Result<std::sync::MutexGuard<'_, HashMap<String, EntityIndex>>> {
         let folder = root.join(e.file.folder());
         let (all, paths) = {
             let mut d = self.dirty.lock().unwrap_or_else(|p| p.into_inner());
@@ -319,7 +460,7 @@ impl Cache {
             (all, mine)
         };
         let mut ents = self.entities.lock().unwrap_or_else(|p| p.into_inner());
-        let cached = ents.get(&e.name).filter(|ix| !all && ix.schema_hash == schema_hash(e)).cloned();
+        let cached = ents.remove(&e.name).filter(|ix| !all && ix.schema_hash == schema_hash(e));
         let ix = match cached {
             Some(mut ix) => {
                 if update_paths(root, e, &mut ix, &paths)? {
@@ -330,8 +471,8 @@ impl Cache {
             }
             None => refresh(root, e, load(root, e))?.0,
         };
-        ents.insert(e.name.clone(), ix.clone());
-        Ok(ix)
+        ents.insert(e.name.clone(), ix);
+        Ok(ents)
     }
 }
 
@@ -358,7 +499,7 @@ fn update_paths(root: &Path, e: &Entity, ix: &mut EntityIndex, paths: &[PathBuf]
             }
             None => {
                 if ix.entries.get(key).is_some_and(|x| x.path == rel) {
-                    ix.entries.remove(key);
+                    ix.take(e, key);
                 }
                 ix.duplicates.retain(|(_, d)| *d != rel);
             }
@@ -380,16 +521,21 @@ impl Watch {
         let cache = Arc::new(Cache::default());
         let c = Arc::clone(&cache);
         let state = root.join(STATE_DIR);
+        let cookies = state.join(COOKIES);
         let mut watcher = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| match ev {
             Ok(ev) => {
                 let rescan = ev.need_rescan();
-                let paths: Vec<PathBuf> = ev.paths.into_iter().filter(|p| !p.starts_with(&state)).collect();
-                if rescan || !paths.is_empty() {
-                    c.note(paths, rescan);
+                let (mine, paths): (Vec<PathBuf>, Vec<PathBuf>) = ev
+                    .paths
+                    .into_iter()
+                    .filter(|p| !p.starts_with(&state) || p.starts_with(&cookies))
+                    .partition(|p| p.starts_with(&cookies));
+                if rescan || !paths.is_empty() || !mine.is_empty() {
+                    c.note(paths, rescan, mine);
                 }
             }
             // an error of the notification stream means events may be lost: read everything again
-            Err(_) => c.note([], true),
+            Err(_) => c.note([], true, Vec::new()),
         })
         .map_err(|e| Error::io(root, "watch", std::io::Error::other(e.to_string())))?;
         watcher

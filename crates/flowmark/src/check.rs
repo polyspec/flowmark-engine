@@ -139,6 +139,7 @@ impl Store {
     /// Report every problem of the store (§8). Nothing is changed.
     pub fn check(&self) -> Result<Report> {
         self.not_migrating()?;
+        self.caught_up()?;
         let mut problems = Vec::new();
         let mut records = 0;
         // every key of every entity, for references

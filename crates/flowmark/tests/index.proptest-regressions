@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc d571de891c667e2fbb4a6ff5c192b102587499e4eb34b26749d55bb5ca452ef6 # shrinks to ops = [HandWrite(2, "---\nstate: open\nparent: T3\n---\n\n# a\n"), Delete(2)]
+cc c9d022f9b10d168d843ea12e4cbe5dc2cf69fcb3da69a9eb2b5dfc4f29455499 # shrinks to ops = [Insert(3, 4115311342566290737), HandRemove(3)]
