@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value as Json, json};
@@ -256,6 +256,8 @@ struct Dirty {
 pub struct Cache {
     entities: Mutex<HashMap<String, EntityIndex>>,
     dirty: Mutex<Dirty>,
+    /// Signalled by every notification, for a caller that waits for one.
+    noted: Condvar,
 }
 
 impl Cache {
@@ -263,6 +265,23 @@ impl Cache {
         let mut d = self.dirty.lock().unwrap_or_else(|p| p.into_inner());
         d.all |= rescan;
         d.paths.extend(paths);
+        self.noted.notify_all();
+    }
+
+    /// Block until a notification has named `path` (or said events were lost). The notification wakes the waiter;
+    /// `limit` is only the verdict for a notification that never comes, for a test that must end.
+    pub fn wait_for(&self, path: &Path, limit: std::time::Duration) -> bool {
+        let d = self.dirty.lock().unwrap_or_else(|p| p.into_inner());
+        let (d, _) = self
+            .noted
+            .wait_timeout_while(d, limit, |d| !d.all && !d.paths.iter().any(|p| p == path))
+            .unwrap_or_else(|p| p.into_inner());
+        d.all || d.paths.iter().any(|p| p == path)
+    }
+
+    /// Say that events were lost, as the OS does on an overflow: the next read scans everything again.
+    pub fn lost_events(&self) {
+        self.note([], true);
     }
 
     /// The current index of `e`: the cached one with the notified paths read again, or a full scan.

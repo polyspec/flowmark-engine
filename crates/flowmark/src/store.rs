@@ -167,8 +167,16 @@ impl Store {
         f()
     }
 
+    /// The index for a read: a watched store answers from its notification-fed cache, which sees a hand edit
+    /// once the OS has delivered its notification.
     pub fn index(&self, e: &Entity) -> Result<EntityIndex> {
         index::current(&self.root, e, self.cache.as_deref())
+    }
+
+    /// The index for a write's checks, under the lock: read from the files (by stat and the racy rule), so that a
+    /// uniqueness or reference check never depends on when a notification arrives.
+    fn index_now(&self, e: &Entity) -> Result<EntityIndex> {
+        index::current(&self.root, e, None)
     }
 
     /// The path of a record, after checking the key (a key is a file name, so it is checked before any path use).
@@ -250,7 +258,7 @@ impl Store {
         if uniq.is_empty() {
             return Ok(());
         }
-        let ix = self.index(e)?;
+        let ix = self.index_now(e)?;
         for (k, entry) in &ix.entries {
             let Ok(other) = &entry.front else { continue };
             if k == key {
@@ -329,7 +337,7 @@ impl Store {
         self.locked(|| {
             let rank = e.fields.iter().find(|f| f.ty == Type::Rank);
             if let Some(r) = rank.filter(|r| !fields.contains_key(&r.name)) {
-                let ix = self.index(e)?;
+                let ix = self.index_now(e)?;
                 let last = ix
                     .entries
                     .values()
@@ -346,7 +354,7 @@ impl Store {
             self.check_refs(e, shown, &fields, None)?;
             match key {
                 Some(k) => {
-                    let ix = self.index(e)?;
+                    let ix = self.index_now(e)?;
                     if ix.entries.keys().any(|x| x.eq_ignore_ascii_case(k)) {
                         return Err(invalid(k, &e.key_name, "unique"));
                     }
@@ -438,7 +446,7 @@ impl Store {
             if fields.is_empty() {
                 continue;
             }
-            let ix = self.index(x)?;
+            let ix = self.index_now(x)?;
             for (k, entry) in &ix.entries {
                 let Ok(front) = &entry.front else { continue };
                 for f in &fields {

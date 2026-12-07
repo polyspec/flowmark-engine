@@ -300,8 +300,8 @@ impl Store {
             if step.from != step.to {
                 let from = self.root.join(&step.from);
                 if from.exists() {
-                    let top = step.from.split('/').next().unwrap_or("");
-                    fsio::remove(&from, &self.root.join(top))?;
+                    // a move may empty the old collection folder too: remove empty folders up to the root
+                    fsio::remove(&from, &self.root)?;
                 }
             }
         }
