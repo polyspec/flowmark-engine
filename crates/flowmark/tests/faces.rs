@@ -179,3 +179,94 @@ fn every_operation_through_mcp() {
     drop(m.child.stdin.take());
     assert!(m.child.wait().unwrap().success());
 }
+
+/// `flowmark serve`: its first line says it waits for the store's serve lock, the next that it serves.
+struct Server {
+    child: std::process::Child,
+    out: BufReader<std::process::ChildStdout>,
+}
+
+impl Server {
+    fn start(root: &Path) -> Server {
+        let mut child = Command::new(BIN).arg("--store").arg(root).arg("serve").stdout(Stdio::piped()).spawn().unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        assert!(line.contains("waiting"), "{line}");
+        Server { child, out }
+    }
+
+    /// Block until the server says it serves: the line is the event.
+    fn serving(&mut self) {
+        let mut line = String::new();
+        self.out.read_line(&mut line).unwrap();
+        assert!(line.contains("serving"), "{line}");
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn the_cli_is_answered_by_the_server() {
+    let (dir, _st) = common::store();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    assert!(flowmark::serve::request(&root, "schema", &json!({})).is_none(), "no server yet");
+
+    let mut a = Server::start(&root);
+    a.serving();
+    let (out, code) = flowmark::serve::request(&root, "schema", &json!({})).unwrap().unwrap();
+    assert_eq!((code, out["entities"][0]["name"].as_str()), (0, Some("task")));
+
+    // the CLI through the server: a hand edit just before a call is seen, errors keep their exit codes
+    let (out, code) = cli(&root, &["insert", "task", r#"{"title":"a"}"#, "--key", "T1"]);
+    assert_eq!((code, out), (0, json!({ "key": "T1" })));
+    std::fs::write(root.join("tasks/T2.md"), "---\nstate: open\nslug: s\nrank: z\n---\n\n# by hand\n").unwrap();
+    let (out, code) = cli(&root, &["insert", "task", r#"{"title":"b","slug":"s"}"#, "--key", "T3"]);
+    assert_eq!((code, out["error"]["rule"].as_str()), (5, Some("unique")));
+    let (out, code) = cli(&root, &["insert", "task", r#"{"title":"c"}"#, "--key", "T4"]);
+    assert_eq!((code, out), (0, json!({ "key": "T4" })));
+    let (out, _) = cli(&root, &["get", "task", "T4"]);
+    assert_eq!(out["fields"]["rank"], "zi", "the rank after the hand-written last one");
+    let (_, code) = cli(&root, &["get", "task", "T9"]);
+    assert_eq!(code, 3);
+
+    // a second server waits on the serve lock, and takes over when the first ends
+    let mut b = Server::start(&root);
+    drop(a);
+    b.serving();
+    assert!(flowmark::serve::request(&root, "schema", &json!({})).is_some());
+    let (out, code) = cli(&root, &["get", "task", "T1"]);
+    assert_eq!((code, out["key"].as_str()), (0, Some("T1")));
+
+    // no server: the socket it left answers nothing, and the CLI runs the operation itself
+    drop(b);
+    assert!(flowmark::serve::request(&root, "schema", &json!({})).is_none());
+    let (out, code) = cli(&root, &["get", "task", "T4"]);
+    assert_eq!((code, out["key"].as_str()), (0, Some("T4")));
+}
+
+/// A server answers only a request for its own store and engine.
+#[cfg(unix)]
+#[test]
+fn a_server_refuses_another_store() {
+    let (dir, _st) = common::store();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let mut a = Server::start(&root);
+    a.serving();
+    let sock = flowmark::serve::socket_path(&root).unwrap();
+    for req in [
+        json!({ "flowmark": "0.0.0-other", "root": root.to_string_lossy(), "op": "schema", "args": {} }),
+        json!({ "flowmark": env!("CARGO_PKG_VERSION"), "root": "/elsewhere", "op": "schema", "args": {} }),
+    ] {
+        let mut s = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        writeln!(s, "{req}").unwrap();
+        let mut line = String::new();
+        BufReader::new(&s).read_line(&mut line).unwrap();
+        assert!(line.contains("refused"), "{line}");
+    }
+}

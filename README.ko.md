@@ -16,9 +16,23 @@ git이 이력을 지키고, 엔진이 모든 쓰기를 스키마로 검사한다
 실행 파일 하나가 CLI와 MCP 서버(`flowmark mcp`) 두 얼굴을 갖고, 둘 다 JSON을 주고받는다. 동작은 `schema`, `get`,
 `list`, `insert`, `update`, `delete`, `next`, `check`, `migrate`다.
 
+CLI 호출은 그 저장소의 서버(`flowmark mcp` 또는 `flowmark serve`)가 떠 있으면 서버가 답하고, 없으면 스스로 실행한다.
+서버는 OS 변경 알림으로 색인을 최신으로 두므로 저장소 크기와 상관없이 비용이 같다. 서버가 없으면 유일 값을 검사하거나
+마지막 rank를 잡는 쓰기가 엔티티 전체를 읽는다(APFS, 레코드 10만 개에서 약 1초).
+
 `--store <폴더>`가 없으면 현재 폴더에서 위로 올라가며 `erDiagram`이 있는 `index.md`를 찾는다. 종료 코드: 0 성공,
 2 인자 오류, 3 없음, 4 충돌, 5 규칙 거부, 6 읽을 수 없는 파일, 7 끝나지 않은 이전, 8 파일 시스템, 9 `check`가 문제를
 찾음.
+
+## 설치와 등록
+
+설치는 실행 파일을 둘 뿐이고 설정을 바꾸지 않는다. MCP 서버 등록은 저장소를 쓰는 프로젝트가 저장소를 지정해서 한다.
+서버는 저장소가 아닌 폴더에서 시작되기 때문이다.
+
+```sh
+cargo install --path crates/flowmark
+claude mcp add --scope project flowmark -- flowmark --store <저장소 폴더> mcp
+```
 
 ## 빌드
 

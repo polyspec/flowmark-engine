@@ -10,6 +10,7 @@ pub mod key;
 pub mod migrate;
 pub mod record;
 pub mod schema;
+pub mod serve;
 pub mod store;
 pub mod value;
 

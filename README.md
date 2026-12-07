@@ -62,11 +62,27 @@ flowmark delete task T1
 flowmark check                 # every problem of the store; changes nothing
 flowmark migrate [--plan]      # move the records to a changed schema
 flowmark mcp                   # the same operations as an MCP server over stdio
+flowmark serve                 # answer the CLI from a watched index until ended
 ```
 
 `--store <dir>` names the store; without it the nearest folder above the working one whose `index.md` holds an
 `erDiagram` is used. The exit code groups the errors: 0 success, 2 argument, 3 not found, 4 conflict, 5 refused by
 a rule, 6 a file that does not read, 7 locked by an unfinished migrate, 8 file system, 9 `check` found problems.
+
+A CLI call is answered by the store's server when one runs (`flowmark mcp` or `flowmark serve`), and runs itself
+otherwise. The server keeps the index current from the OS's change notifications, so a call costs the same in a
+store of any size; without one, a write that checks a unique value or takes the last rank reads the whole entity
+(about a second at 100,000 records on APFS).
+
+## Install and register
+
+Installing puts the executable on the machine; it changes no setting. A store is registered as an MCP server by the
+project that uses it, with the store named, since a server is started from a folder that is not the store:
+
+```sh
+cargo install --path crates/flowmark
+claude mcp add --scope project flowmark -- flowmark --store <store folder> mcp
+```
 
 ## Build
 

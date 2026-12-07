@@ -4,10 +4,11 @@
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use flowmark::api::{self, OPERATIONS};
 use flowmark::index::Watch;
-use flowmark::{Error, Store};
+use flowmark::{Error, Store, serve};
 use serde_json::{Map, Value as Json, json};
 
 const USAGE: &str = "usage: flowmark [--store <dir>] <operation> …
@@ -20,7 +21,10 @@ const USAGE: &str = "usage: flowmark [--store <dir>] <operation> …
   next <entity> <key>
   check
   migrate [--plan]
-  mcp";
+  mcp      the MCP server over stdio; it also serves the CLI while it runs
+  serve    serve the CLI: answer it from a watched index until ended
+
+A CLI call is answered by the store's server when one runs, and runs itself otherwise.";
 
 fn usage(name: &str, rule: &'static str) -> Error {
     Error::Argument { name: name.to_string(), rule }
@@ -98,18 +102,30 @@ fn run_cli(argv: Vec<String>) -> Result<(Json, i32), Error> {
     }
     let Some(op) = pos.first().cloned() else { return Err(usage("operation", "required")) };
     let root = store_root(store)?;
-    if op == "mcp" {
+    if op == "mcp" || op == "serve" {
         if pos.len() != 1 || !flags.is_empty() {
-            return Err(usage("mcp", "positional_count"));
+            return Err(usage(&op, "positional_count"));
         }
-        serve(root)?;
+        let root = std::fs::canonicalize(&root).map_err(|e| Error::io(&root, "open", e))?;
+        let watch = Arc::new(Watch::start(&root)?);
+        if op == "serve" {
+            println!("{}", json!({ "waiting": root.to_string_lossy() }));
+            serve::serve(&root, watch, |sock| println!("{}", json!({ "serving": sock.to_string_lossy() })))?;
+        } else {
+            let (r, w) = (root.clone(), watch.clone());
+            // the CLI's server, once no other process serves the store; it ends with this process
+            std::thread::spawn(move || serve::serve(&r, w, |_| {}));
+            mcp(&root, &watch)?;
+        }
         return Ok((Json::Null, 0));
     }
     let args = cli_args(&op, &pos[1..], &flags)?;
+    let root = std::fs::canonicalize(&root).map_err(|e| Error::io(&root, "open", e))?;
+    if let Some(answer) = serve::request(&root, &op, &args) {
+        return answer;
+    }
     let s = Store::open(&root)?;
-    let out = api::call(&s, &op, &args)?;
-    let code = if op == "check" && out["problems"].as_array().is_some_and(|p| !p.is_empty()) { 9 } else { 0 };
-    Ok((out, code))
+    Ok(serve::run(&s, &op, &args))
 }
 
 fn tools() -> Json {
@@ -181,24 +197,22 @@ fn handle(root: &std::path::Path, watch: &Watch, req: &Json) -> Option<Json> {
 
 /// The MCP server over stdio: one JSON-RPC message per line. It waits on its input, which wakes it; it ends at
 /// the input's end.
-fn serve(root: PathBuf) -> Result<(), Error> {
-    let root = std::fs::canonicalize(&root).map_err(|e| Error::io(&root, "open", e))?;
-    let watch = Watch::start(&root)?;
+fn mcp(root: &std::path::Path, watch: &Watch) -> Result<(), Error> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
-        let line = line.map_err(|e| Error::io(&root, "stdin", e))?;
+        let line = line.map_err(|e| Error::io(root, "stdin", e))?;
         if line.trim().is_empty() {
             continue;
         }
         let resp = match serde_json::from_str::<Json>(&line) {
-            Ok(req) => handle(&root, &watch, &req),
+            Ok(req) => handle(root, watch, &req),
             Err(_) => {
                 Some(json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": "parse error" } }))
             }
         };
         if let Some(r) = resp {
-            writeln!(stdout, "{r}").and_then(|_| stdout.flush()).map_err(|e| Error::io(&root, "stdout", e))?;
+            writeln!(stdout, "{r}").and_then(|_| stdout.flush()).map_err(|e| Error::io(root, "stdout", e))?;
         }
     }
     Ok(())
