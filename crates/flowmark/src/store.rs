@@ -247,7 +247,53 @@ impl Store {
     }
 
     /// Refuse a value of a `UK` field or a unique reference (`o|`) that another record holds.
-    fn check_unique(&self, e: &Entity, key: &str, f: &Fields, only: Option<&[String]>) -> Result<()> {
+    /// The index of a write's checks, read at most once per write and only when a check needs it.
+    fn index_once<'a>(&self, e: &Entity, slot: &'a mut Option<EntityIndex>) -> Result<&'a EntityIndex> {
+        if slot.is_none() {
+            *slot = Some(self.index_now(e)?);
+        }
+        Ok(slot.get_or_insert_default())
+    }
+
+    /// Whether a record whose key equals `key` but for ASCII case exists where the template would put it. Only the
+    /// folders on that path are read: a key's case variants differ from it in the path only by case, since the path
+    /// is the key's slices, its bucket (letters, then digits) and literal text (§4.4).
+    fn key_taken(&self, e: &Entity, key: &str) -> Result<bool> {
+        let Some(rel) = e.file.path_of(key) else { return Ok(false) };
+        let segs: Vec<&str> = rel.split('/').collect();
+        let mut dirs = vec![self.root.clone()];
+        for (i, seg) in segs.iter().enumerate() {
+            let last = i + 1 == segs.len();
+            let mut next = Vec::new();
+            for d in &dirs {
+                let entries = match fs::read_dir(d) {
+                    Ok(x) => x,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(Error::io(d, "read_dir", err)),
+                };
+                for entry in entries {
+                    let entry = entry.map_err(|err| Error::io(d, "read_dir", err))?;
+                    if entry.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(seg)) {
+                        if last {
+                            return Ok(true);
+                        }
+                        next.push(entry.path());
+                    }
+                }
+            }
+            dirs = next;
+        }
+        Ok(false)
+    }
+
+    fn check_unique(
+        &self,
+        e: &Entity,
+        key: &str,
+        f: &Fields,
+        only: Option<&[String]>,
+        slot: &mut Option<EntityIndex>,
+    ) -> Result<()> {
         let uniq: Vec<_> = e
             .fields
             .iter()
@@ -258,7 +304,7 @@ impl Store {
         if uniq.is_empty() {
             return Ok(());
         }
-        let ix = self.index_now(e)?;
+        let ix = self.index_once(e, slot)?;
         for (k, entry) in &ix.entries {
             let Ok(other) = &entry.front else { continue };
             if k == key {
@@ -335,9 +381,10 @@ impl Store {
             (KeyKind::Time, None) => {}
         }
         self.locked(|| {
+            let mut slot = None;
             let rank = e.fields.iter().find(|f| f.ty == Type::Rank);
             if let Some(r) = rank.filter(|r| !fields.contains_key(&r.name)) {
-                let ix = self.index_now(e)?;
+                let ix = self.index_once(e, &mut slot)?;
                 let last = ix
                     .entries
                     .values()
@@ -350,12 +397,11 @@ impl Store {
                 fields.insert(r.name.clone(), Value::Str(v));
             }
             let text = self.render(e, shown, &fields)?;
-            self.check_unique(e, shown, &fields, None)?;
+            self.check_unique(e, shown, &fields, None, &mut slot)?;
             self.check_refs(e, shown, &fields, None)?;
             match key {
                 Some(k) => {
-                    let ix = self.index_now(e)?;
-                    if ix.entries.keys().any(|x| x.eq_ignore_ascii_case(k)) {
+                    if self.key_taken(e, k)? {
                         return Err(invalid(k, &e.key_name, "unique"));
                     }
                     let (_, p) = self.path_of(e, k)?;
@@ -430,7 +476,7 @@ impl Store {
             }
             let text = self.render(e, key, &new)?;
             let changed: Vec<String> = patch.keys().cloned().collect();
-            self.check_unique(e, key, &new, Some(&changed))?;
+            self.check_unique(e, key, &new, Some(&changed), &mut None)?;
             self.check_refs(e, key, &new, Some(&cur))?;
             let (_, p) = self.path_of(e, key)?;
             fsio::replace(&self.root, &p, text.as_bytes())?;

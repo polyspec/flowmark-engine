@@ -109,34 +109,51 @@ fn insert(ix: &mut EntityIndex, e: &Entity, key: String, entry: Entry) {
 
 /// Scan an entity's folder, reusing the entries of `old` that the racy rule allows.
 pub fn scan(root: &Path, e: &Entity, old: Option<&EntityIndex>) -> Result<EntityIndex> {
+    refresh(root, e, old.cloned()).map(|(ix, _)| ix)
+}
+
+/// `scan` that takes the old index, moving its entries instead of copying them, and says whether the result
+/// differs from it (an entry read again, added or gone, or a racy entry whose recheck moves the scan time).
+pub fn refresh(root: &Path, e: &Entity, old: Option<EntityIndex>) -> Result<(EntityIndex, bool)> {
     let hash = schema_hash(e);
-    let old = old.filter(|o| o.schema_hash == hash);
+    let mut old = old.filter(|o| o.schema_hash == hash);
+    let old_scanned = old.as_ref().map_or(0, |o| o.scanned_ns);
     let scanned_ns = now_ns();
     let w = fsio::walk(root, e.file.folder())?;
-    let mut ix = EntityIndex { schema_hash: hash, scanned_ns, symlinks: w.symlinks, ..Default::default() };
+    let mut symlinks = w.symlinks;
+    symlinks.sort();
+    let mut stale = old.as_ref().is_none_or(|o| o.symlinks != symlinks || !o.duplicates.is_empty());
+    let mut ix = EntityIndex { schema_hash: hash, scanned_ns, symlinks, ..Default::default() };
     for (rel, key) in w.records {
         let p = root.join(&rel);
-        let reuse = match (old.and_then(|o| o.entries.get(&key).map(|x| (o, x))), stat(&p)) {
-            (Some((o, x)), Ok((size, mtime))) if x.path == rel && x.size == size && x.mtime_ns == mtime => {
-                if mtime < o.scanned_ns {
-                    Some(x.clone())
+        let prior = old.as_mut().and_then(|o| o.entries.remove(&key));
+        let reuse = match (prior, stat(&p)) {
+            (Some(x), Ok((size, mtime))) if x.path == rel && x.size == size && x.mtime_ns == mtime => {
+                if mtime < old_scanned {
+                    Some(x)
                 } else {
                     // racy: the file may have changed within the mtime's resolution after the old scan
+                    stale = true;
                     let bytes = fs::read(&p).map_err(|err| Error::io(&p, "read", err))?;
-                    (fnv(&bytes) == x.hash).then(|| x.clone())
+                    (fnv(&bytes) == x.hash).then_some(x)
                 }
             }
             _ => None,
         };
         let entry = match reuse {
             Some(x) => Some(x),
-            None => read_entry(root, e, &rel)?,
+            None => {
+                stale = true;
+                read_entry(root, e, &rel)?
+            }
         };
         if let Some(entry) = entry {
             insert(&mut ix, e, key, entry);
         }
     }
-    Ok(ix)
+    // an entry of the old index that no file holds any more
+    stale |= old.is_some_and(|o| !o.entries.is_empty()) || !ix.duplicates.is_empty();
+    Ok((ix, stale))
 }
 
 fn index_path(root: &Path, e: &Entity) -> PathBuf {
@@ -308,10 +325,10 @@ impl Cache {
                 if update_paths(root, e, &mut ix, &paths)? {
                     ix
                 } else {
-                    scan(root, e, Some(&ix))?
+                    refresh(root, e, Some(ix))?.0
                 }
             }
-            None => scan(root, e, load(root, e).as_ref())?,
+            None => refresh(root, e, load(root, e))?.0,
         };
         ents.insert(e.name.clone(), ix.clone());
         Ok(ix)
@@ -387,15 +404,7 @@ pub fn current(root: &Path, e: &Entity, cache: Option<&Cache>) -> Result<EntityI
     if let Some(c) = cache {
         return c.get(root, e);
     }
-    let old = load(root, e);
-    let ix = scan(root, e, old.as_ref())?;
-    // save when an entry changed, or when an entry was racy (its recheck moves the scan time past it)
-    let stale = old.as_ref().is_none_or(|o| {
-        o.entries != ix.entries
-            || o.duplicates != ix.duplicates
-            || o.symlinks != ix.symlinks
-            || ix.entries.values().any(|x| x.mtime_ns >= o.scanned_ns)
-    });
+    let (ix, stale) = refresh(root, e, load(root, e))?;
     if stale {
         // a read-only store keeps no index (§9)
         let _ = save(root, e, &ix);
