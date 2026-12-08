@@ -143,3 +143,59 @@ fn states_are_compared_with_head() {
     let found: Vec<_> = r.problems.iter().map(|p| (p.code, p.path.as_str(), p.detail.get("head").cloned())).collect();
     assert_eq!(found, [("unreachable_state", "tasks/T1.md", Some("done".to_string()))]);
 }
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for e in fs::read_dir(from).unwrap().flatten() {
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&src, &dst);
+        } else {
+            fs::copy(&src, &dst).unwrap();
+        }
+    }
+}
+
+/// The report of `check` on a copy of each real-data store under `private/` matches the reference checker
+/// `tools/check_store.py` (§15 step 6, §19 F): the same records, the same dangling references by entity and field,
+/// and nothing else from either. Optional, since the copies are private and the reference needs python3:
+/// `cargo test -- --ignored` where they are present. `check` writes its index, so it runs on a copy.
+#[test]
+#[ignore]
+fn real_fixtures_check_like_the_reference() {
+    use std::collections::BTreeMap;
+    let stores = common::example_stores();
+    assert!(!stores.is_empty(), "no store under private/");
+    let reference = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/check_store.py");
+    for src in stores {
+        let dir = tempfile::tempdir().unwrap();
+        copy_dir(&src, dir.path());
+        let _ = fs::remove_dir_all(dir.path().join(".flowmark"));
+
+        let out = Command::new("python3").arg(&reference).arg(dir.path()).output().expect("run python3");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(out.status.success(), "{src:?}: the reference reports a problem:\n{text}");
+        let mut lines = text.lines();
+        let head = lines.next().unwrap();
+        let want_records: usize = head.split(" records").next().unwrap().rsplit(' ').next().unwrap().parse().unwrap();
+        let mut want = BTreeMap::new();
+        for l in lines {
+            if let Some(rest) = l.trim().strip_prefix("dangling ") {
+                let (what, n) = rest.rsplit_once(": ").unwrap();
+                let field = what.split(" -> ").next().unwrap().to_string();
+                want.insert(field, n.parse::<usize>().unwrap());
+            }
+        }
+
+        let st = Store::open(dir.path()).unwrap();
+        let r = st.check().unwrap();
+        let mut got = BTreeMap::new();
+        for p in &r.problems {
+            assert_eq!(p.code, "dangling", "{src:?}: {p:?}");
+            let e = st.schema.entities.iter().find(|e| p.path.starts_with(&format!("{}/", e.file.folder()))).unwrap();
+            *got.entry(format!("{}.{}", e.name, p.detail["field"])).or_insert(0) += 1;
+        }
+        assert_eq!(r.records, want_records, "{src:?}");
+        assert_eq!(got, want, "{src:?}");
+    }
+}

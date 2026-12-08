@@ -248,6 +248,27 @@ fn list_filters_orders_and_pages() {
     assert_eq!(keys(&page.items), ["C", "D", "A", "B"]);
     let page = st.list("task", &q(vec![], Some(("rank", false)), 2, 1)).unwrap();
     assert_eq!((keys(&page.items), page.has_more), (vec!["C"], true));
+    // the key's own field, through the index when a filter is given
+    let page = st.list("task", &q(vec![], Some(("id", true)), 1, 2)).unwrap();
+    assert_eq!((keys(&page.items), page.has_more), (vec!["C", "B"], true));
+    let page = st.list("task", &q(vec![("tags", Pred::Contains(s("y")))], Some(("id", true)), 0, 10)).unwrap();
+    assert_eq!(keys(&page.items), ["D", "C"]);
+    // count: what list pages through, with or without a filter
+    assert_eq!(st.count("task", &[]).unwrap(), 4);
+    assert_eq!(st.count("task", &[("tags".into(), Pred::Contains(s("x")))]).unwrap(), 2);
+    assert_eq!(st.count("task", &[("points".into(), Pred::Missing)]).unwrap(), 1);
+    assert!(st.count("task", &[("title".into(), Pred::Missing)]).is_err());
+    // count by a field: each value in its order, no value last, in one pass; the counts add up to count
+    let by = |f: Vec<(String, Pred)>, field: &str| st.count_by("task", &f, field);
+    let int = |n| Some(Value::Int(n));
+    assert_eq!(by(vec![], "points").unwrap(), [(int(1), 1), (int(2), 1), (int(3), 1), (None, 1)]);
+    assert_eq!(by(vec![("tags".into(), Pred::Contains(s("x")))], "points").unwrap(), [(int(1), 1), (int(3), 1)]);
+    assert_eq!(by(vec![("points".into(), Pred::Missing)], "points").unwrap(), [(None, 1)]);
+    assert_eq!(by(vec![("points".into(), Pred::In(vec![Value::Int(9)]))], "points").unwrap(), []);
+    assert_eq!(by(vec![], "tags").unwrap_err().to_json()["rule"], "count_by_list");
+    assert_eq!(by(vec![], "title").unwrap_err().to_json()["rule"], "count_by_field");
+    assert_eq!(by(vec![], "nope").unwrap_err().to_json()["rule"], "count_by_field");
+    assert!(by(vec![("title".into(), Pred::Missing)], "points").is_err(), "the filter is checked as count's");
     // refused queries
     assert!(st.list("task", &q(vec![("title", Pred::Missing)], None, 0, 1)).is_err(), "a placed field is not indexed");
     assert!(st.list("task", &q(vec![("points", Pred::Contains(Value::Int(1)))], None, 0, 1)).is_err());
@@ -257,6 +278,12 @@ fn list_filters_orders_and_pages() {
     let page = st.list("task", &q(vec![], None, 0, 10)).unwrap();
     assert_eq!(keys(&page.items), ["A", "B", "C", "D"]);
     assert!(matches!(page.items[1].record, Err(Error::Malformed { .. })));
+    assert_eq!(st.count("task", &[]).unwrap(), 4, "it counts, as it keeps its place");
+    assert_eq!(
+        st.count_by("task", &[], "points").unwrap(),
+        [(Some(Value::Int(1)), 1), (Some(Value::Int(2)), 1), (Some(Value::Int(3)), 1), (None, 1)],
+        "with no value"
+    );
 }
 
 #[test]
@@ -266,7 +293,8 @@ fn key_order_walk_matches_the_index() {
     for i in 0..25 {
         made.push(st.insert("note", None, fields(&[("body", s(&format!("n{i}")))])).unwrap());
     }
-    made.sort();
+    // made within a second or two, the keys are still in the order they were made (§5)
+    assert!(made.is_sorted(), "{made:?}");
     let mut walked = Vec::new();
     let mut offset = 0;
     loop {
@@ -278,10 +306,25 @@ fn key_order_walk_matches_the_index() {
         }
     }
     assert_eq!(walked, made);
-    // the same order through the index (an order on the key's own field is not offered, so filter on nothing
-    // but force the index with an always-true range on another entity is not possible: compare with the index)
+    assert_eq!(st.count("note", &[]).unwrap(), 25, "counted by file names");
     let ix = st.index(st.schema.entity("note").unwrap()).unwrap();
     assert_eq!(ix.entries.keys().cloned().collect::<Vec<_>>(), made);
+    // the key's own field orders by the key in either direction; descending walks the folders backwards
+    let order = |desc| Some(("id".to_string(), desc));
+    let mut back = Vec::new();
+    let mut offset = 0;
+    loop {
+        let page = st.list("note", &Query { order: order(true), offset, limit: 7, ..Default::default() }).unwrap();
+        back.extend(page.items.iter().map(|i| i.key.clone()));
+        offset += 7;
+        if !page.has_more {
+            break;
+        }
+    }
+    made.reverse();
+    assert_eq!(back, made);
+    let page = st.list("note", &Query { order: order(false), limit: 3, ..Default::default() }).unwrap();
+    assert_eq!(keys(&page.items), made.iter().rev().take(3).cloned().collect::<Vec<_>>());
 }
 
 #[test]

@@ -46,7 +46,7 @@ fn time_parts() {
 #[test]
 fn timekeys() {
     let at = UNIX_EPOCH + Duration::from_secs(1_796_657_412);
-    let k = new_timekey(at).unwrap();
+    let k = new_timekey(at, None).unwrap();
     assert!(is_timekey(&k), "{k}");
     assert!(k.starts_with(&time_part(at)));
     assert_eq!(k, k.to_lowercase());
@@ -54,8 +54,54 @@ fn timekeys() {
     for bad in ["20261207-153012-K3F9Q2", "20261207-153012-k3f9qi", "20261207153012-k3f9q2", "20261207-153012-k3f9q"] {
         assert!(!is_timekey(bad), "{bad}");
     }
-    let keys: std::collections::HashSet<String> = (0..1000).map(|_| new_timekey(at).unwrap()).collect();
-    assert!(keys.len() > 990, "30 random bits: {} distinct of 1000", keys.len());
+    let keys: std::collections::HashSet<String> = (0..1000).map(|_| new_timekey(at, None).unwrap()).collect();
+    assert!(keys.len() > 990, "20 random bits in one microsecond: {} distinct of 1000", keys.len());
+}
+
+/// A key holds its time to the microsecond, and a key made after another comes after it (§5): within one
+/// microsecond, after a clock set back, after a key of the earlier form, across a day, a month and a year.
+#[test]
+fn timekeys_come_after_the_last() {
+    let at = UNIX_EPOCH + Duration::from_micros(1_796_657_412_345_678); // 20261207-153012.345678
+    let k = new_timekey(at, None).unwrap();
+    assert!(k.starts_with("20261207-153012.345678-") && k.len() == 27 && is_timekey(&k), "{k}");
+    // the same microsecond, ten thousand times: each a microsecond after the one before
+    let mut last = k;
+    for _ in 0..10_000 {
+        let k = new_timekey(at, Some(&last)).unwrap();
+        assert!(is_timekey(&k) && k > last, "{k} after {last}");
+        last = k;
+    }
+    assert!(last.starts_with("20261207-153012.355678-"), "{last}");
+    // a clock set back still comes after; a later time is its own
+    let back = UNIX_EPOCH + Duration::from_secs(1_796_657_412 - 3600);
+    assert!(new_timekey(back, Some(&last)).unwrap().starts_with("20261207-153012.355679-"));
+    let later = UNIX_EPOCH + Duration::from_micros(1_796_657_472_000_001);
+    assert!(new_timekey(later, Some(&last)).unwrap().starts_with("20261207-153112.000001-"));
+    // the last microsecond of a second, a day, a month, a year
+    for (from, to) in [
+        ("20261231-235959.999999-zzzz", "20270101-000000.000000-"),
+        ("20240228-235959.999999-zzzz", "20240229-000000.000000-"),
+        ("20261130-235959.999999-zzzz", "20261201-000000.000000-"),
+    ] {
+        let k = new_timekey(UNIX_EPOCH, Some(from)).unwrap();
+        assert!(k.starts_with(to) && is_timekey(&k), "{from} -> {k}");
+    }
+    // a key of the earlier form stays valid, and a key after it in its second sorts after it
+    let old = "20261207-153012-zzzzzz";
+    assert!(is_timekey(old));
+    let k = new_timekey(UNIX_EPOCH, Some(old)).unwrap();
+    assert!(k.starts_with("20261207-153012.000000-") && k.as_str() > old, "{k}");
+    // a name that is not a timekey is not followed
+    assert!(new_timekey(at, Some("20991231-235959.999999-ZZZZ")).unwrap().starts_with("20261207-153012.345678-"));
+    for bad in [
+        "20261207-153012.34567-k3f9",
+        "20261207-153012.345678-K3F9",
+        "20261207-153012.345678k3f9a",
+        "20261207-153012.34567a-k3f9",
+    ] {
+        assert!(!is_timekey(bad), "{bad}");
+    }
 }
 
 #[test]

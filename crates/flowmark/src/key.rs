@@ -35,14 +35,21 @@ pub fn check_user(k: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// `YYYYMMDD-HHMMSS-xxxxxx`.
+/// `YYYYMMDD-HHMMSS.ffffff-xxxx`, or the earlier `YYYYMMDD-HHMMSS-xxxxxx`, which stays valid (§5).
 pub fn is_timekey(k: &str) -> bool {
     let b = k.as_bytes();
-    b.len() == 22
-        && b[8] == b'-'
-        && b[15] == b'-'
-        && b[..8].iter().chain(&b[9..15]).all(u8::is_ascii_digit)
-        && b[16..].iter().all(|c| CROCKFORD.contains(c))
+    let date = |b: &[u8]| b[8] == b'-' && b[..8].iter().chain(&b[9..15]).all(u8::is_ascii_digit);
+    match b.len() {
+        22 => date(b) && b[15] == b'-' && b[16..].iter().all(|c| CROCKFORD.contains(c)),
+        27 => {
+            date(b)
+                && b[15] == b'.'
+                && b[16..22].iter().all(u8::is_ascii_digit)
+                && b[22] == b'-'
+                && b[23..].iter().all(|c| CROCKFORD.contains(c))
+        }
+        _ => false,
+    }
 }
 
 pub fn check(kind: KeyKind, k: &str) -> Result<(), &'static str> {
@@ -74,13 +81,46 @@ pub fn time_part(at: SystemTime) -> String {
     format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-/// A new timekey: the time of `at` and 30 random bits. Uniqueness is settled by creating the file (§5).
-pub fn new_timekey(at: SystemTime) -> Result<String, getrandom::Error> {
+/// Days since 1970-01-01 of a date (Howard Hinnant's days_from_civil).
+fn days(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The seconds since 1970 of a time part `YYYYMMDD-HHMMSS`.
+fn secs_of(t: &str) -> i64 {
+    let n = |a: usize, b: usize| t[a..b].parse::<i64>().unwrap_or(0);
+    days(n(0, 4), n(4, 6), n(6, 8)) * 86_400 + n(9, 11) * 3600 + n(11, 13) * 60 + n(13, 15)
+}
+
+/// The time of a timekey in microseconds since 1970, as the position a later key must pass: a key of the earlier
+/// form sorts before every key of the later form in its second (`-` is before `.`), so it stands just before that
+/// second's first microsecond.
+fn micros_of(k: &str) -> i64 {
+    let secs = secs_of(&k[..15]) * 1_000_000;
+    if k.as_bytes()[15] == b'.' { secs + k[16..22].parse::<i64>().unwrap_or(0) } else { secs - 1 }
+}
+
+/// A new timekey: the time of `at` to the microsecond and 20 random bits (§5). `after` is the store's greatest
+/// timekey: when `at` is not past it (keys made within a microsecond, or a clock set back), the new key takes the
+/// microsecond after it, so that the keys the engine makes in a store are in the order they were made. Uniqueness
+/// is settled by creating the file.
+pub fn new_timekey(at: SystemTime, after: Option<&str>) -> Result<String, getrandom::Error> {
     let mut b = [0u8; 4];
     getrandom::fill(&mut b)?;
-    let n = u32::from_le_bytes(b);
-    let tail: String = (0..6).map(|i| CROCKFORD[(n >> (5 * i) & 31) as usize] as char).collect();
-    Ok(format!("{}-{tail}", time_part(at)))
+    let r = u32::from_le_bytes(b) & 0xf_ffff;
+    let now = at.duration_since(UNIX_EPOCH).map(|d| d.as_micros() as i64).unwrap_or(0);
+    let us = match after.filter(|a| is_timekey(a)) {
+        Some(a) => now.max(micros_of(a) + 1),
+        None => now,
+    };
+    let secs = UNIX_EPOCH + std::time::Duration::from_secs(us.div_euclid(1_000_000).max(0) as u64);
+    let tail: String = (0..4).rev().map(|i| CROCKFORD[(r >> (5 * i) & 31) as usize] as char).collect();
+    Ok(format!("{}.{:06}-{tail}", time_part(secs), us.rem_euclid(1_000_000)))
 }
 
 const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";

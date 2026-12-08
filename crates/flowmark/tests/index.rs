@@ -42,6 +42,10 @@ enum Op {
     /// By hand, in `tasks/` or in `tasks/sub/`: the second makes a key that two files hold.
     HandWrite(bool, u8, String),
     HandRemove(bool, u8),
+    /// By hand: `tasks/sub` moved to `tasks/moved` or back, its files with it.
+    HandMoveFolder,
+    /// By hand: `tasks/sub` removed with its files.
+    HandRemoveFolder,
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -54,6 +58,8 @@ fn op() -> impl Strategy<Value = Op> {
         (0u8..6, "---\nstate: open\n---\n\n# [a-z]{1,8}\n").prop_map(|(k, t)| Op::HandWrite(true, k, t)),
         (0u8..6).prop_map(|k| Op::HandRemove(false, k)),
         (0u8..6).prop_map(|k| Op::HandRemove(true, k)),
+        Just(Op::HandMoveFolder),
+        Just(Op::HandRemoveFolder),
     ]
 }
 
@@ -88,6 +94,15 @@ fn apply(st: &Store, root: &std::path::Path, o: Op) {
         Op::HandRemove(sub, k) => {
             let dir = root.join(if sub { "tasks/sub" } else { "tasks" });
             let _ = fs::remove_file(dir.join(format!("{}.md", key(k))));
+            Ok(())
+        }
+        Op::HandMoveFolder => {
+            let (a, b) = (root.join("tasks/sub"), root.join("tasks/moved"));
+            let _ = if a.exists() && !b.exists() { fs::rename(&a, &b) } else { fs::rename(&b, &a) };
+            Ok(())
+        }
+        Op::HandRemoveFolder => {
+            let _ = fs::remove_dir_all(root.join("tasks/sub"));
             Ok(())
         }
     };
@@ -193,4 +208,130 @@ fn the_watch_follows_notifications() {
     fs::remove_file(&p2).unwrap();
     watch.cache.lost_events();
     assert_eq!(ws.index(&e).unwrap().entries.len(), 1);
+}
+
+/// A file made, edited or deleted by hand counts at once: a store opened after it (one per request, as the servers
+/// open it) catches up at its first read and lists and counts it, without waiting for anything but the
+/// notifications. A store value sees its own writes.
+#[test]
+fn a_hand_change_counts_at_the_next_store() {
+    use flowmark::{Pred, Query};
+    let (dir, st) = store();
+    st.insert("task", Some("T1"), task("one")).unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let watch = Watch::start(&root).unwrap();
+    let open = || Store::open_request(&root, watch.cache.clone()).unwrap();
+    let done = || vec![("state".to_string(), Pred::In(vec![s("done")]))];
+    let keys = |st: &Store| -> Vec<String> {
+        st.list("task", &Query { limit: 10, ..Default::default() }).unwrap().items.into_iter().map(|i| i.key).collect()
+    };
+    let first = open();
+    assert_eq!(first.count("task", &[]).unwrap(), 1);
+    // made by hand
+    fs::write(root.join("tasks/T2.md"), "---\nstate: done\nrank: s\n---\n\n# by hand\n\n## Evidence\n\nyes\n").unwrap();
+    let st = open();
+    assert_eq!((st.count("task", &[]).unwrap(), st.count("task", &done()).unwrap()), (2, 1));
+    assert_eq!(keys(&st), ["T1", "T2"]);
+    // edited by hand: its state is counted as it is now
+    let p = root.join("tasks/T2.md");
+    fs::write(&p, read(&root, "tasks/T2.md").replace("state: done", "state: open")).unwrap();
+    assert_eq!(open().count("task", &done()).unwrap(), 0);
+    // deleted by hand
+    fs::remove_file(&p).unwrap();
+    let st = open();
+    assert_eq!(st.count("task", &[]).unwrap(), 1);
+    assert_eq!(keys(&st), ["T1"]);
+    // a store value that has read sees its own write
+    st.insert("task", Some("T3"), task("three")).unwrap();
+    assert_eq!(st.count("task", &[]).unwrap(), 2);
+    assert_eq!(keys(&st), ["T1", "T3"]);
+}
+
+/// A store value kept across requests (`open_watched`) catches up at every read: a hand edit counts at once.
+#[test]
+fn a_long_lived_store_sees_each_hand_change() {
+    let (dir, st) = store();
+    st.insert("task", Some("T1"), task("one")).unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let watch = Watch::start(&root).unwrap();
+    let ws = Store::open_watched(&root, watch.cache.clone()).unwrap();
+    for i in 2..12 {
+        fs::write(root.join(format!("tasks/T{i}.md")), "---\nstate: open\nrank: s\n---\n\n# by hand\n").unwrap();
+        assert_eq!(ws.count("task", &[]).unwrap(), i, "the write of T{i}");
+    }
+    for i in 2..12 {
+        fs::remove_file(root.join(format!("tasks/T{i}.md"))).unwrap();
+        assert_eq!(ws.count("task", &[]).unwrap(), 12 - i, "the removal of T{i}");
+    }
+}
+
+/// A folder moved in by hand, with records in it, is walked alone: its records have no notification of their
+/// own, and the entity is not scanned again (a full scan moves the index's scan time). The index equals a fresh
+/// scan.
+#[test]
+fn a_folder_moved_in_is_read_alone() {
+    let (dir, st) = store();
+    st.insert("note", None, flowmark::Fields::new()).ok();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let watch = Watch::start(&root).unwrap();
+    let ws = Store::open_watched(&root, watch.cache.clone()).unwrap();
+    let e = ws.schema.entity("note").unwrap().clone();
+    let before = ws.index(&e).unwrap();
+    let key = "20260101-000000.000001-aaaa";
+    // made outside every entity's folder, then moved in
+    let folder = root.join("staging/2026/01");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join(format!("{key}.md")), "## Body\n\nhand\n").unwrap();
+    fs::create_dir_all(root.join("notes")).unwrap();
+    fs::rename(root.join("staging/2026"), root.join("notes/2026")).unwrap();
+    // `index` answers as of the last catch-up
+    watch.cache.sync(&root).unwrap();
+    let after = ws.index(&e).unwrap();
+    assert!(after.entries.contains_key(key));
+    assert_eq!(after.scanned_ns, before.scanned_ns, "no full scan");
+    assert_eq!(after.entries, index::scan(&root, &e, None).unwrap().entries);
+    // and the folder removed by hand
+    fs::remove_dir_all(root.join("notes/2026")).unwrap();
+    watch.cache.sync(&root).unwrap();
+    let gone = ws.index(&e).unwrap();
+    assert!(!gone.entries.contains_key(key));
+    assert_eq!(gone.scanned_ns, before.scanned_ns, "no full scan");
+}
+
+/// A record renamed by hand to another case of its name: one record, as the walk of a fresh scan finds it, on a
+/// file system that folds case and on one that does not.
+#[test]
+fn a_rename_by_case_leaves_one_record() {
+    let (dir, st) = store();
+    st.insert("task", Some("k1"), task("one")).unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let watch = Watch::start(&root).unwrap();
+    let ws = Store::open_watched(&root, watch.cache.clone()).unwrap();
+    let e = ws.schema.entity("task").unwrap().clone();
+    assert_eq!(ws.count("task", &[]).unwrap(), 1);
+    fs::rename(root.join("tasks/k1.md"), root.join("tasks/K1.md")).unwrap();
+    assert_eq!(ws.count("task", &[]).unwrap(), 1);
+    let keys: Vec<String> = ws.index(&e).unwrap().entries.into_keys().collect();
+    assert_eq!(keys, ["K1"]);
+    assert_eq!(ws.index(&e).unwrap().entries, index::scan(&root, &e, None).unwrap().entries);
+}
+
+/// Where case folds, an entity folder whose name on disk differs from the schema's in case is the entity's folder:
+/// the notifications spell it as the disk does, and still reach the index.
+#[test]
+fn a_folder_spelt_in_another_case_is_followed() {
+    let (dir, st) = store();
+    st.insert("task", Some("T1"), task("one")).unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let watch = Watch::start(&root).unwrap();
+    if !root.join(".FLOWMARK").exists() {
+        return; // the file system does not fold case: `Tasks` is another folder
+    }
+    fs::rename(root.join("tasks"), root.join("Tasks")).unwrap();
+    let ws = Store::open_watched(&root, watch.cache.clone()).unwrap();
+    assert_eq!(ws.count("task", &[]).unwrap(), 1);
+    fs::write(root.join("Tasks/T2.md"), "---\nstate: open\nrank: s\n---\n\n# by hand\n").unwrap();
+    assert_eq!(ws.count("task", &[]).unwrap(), 2);
+    fs::remove_file(root.join("Tasks/T1.md")).unwrap();
+    assert_eq!(ws.count("task", &[]).unwrap(), 1);
 }

@@ -162,7 +162,18 @@ impl Store {
             let mut lower: HashMap<String, &str> = HashMap::new();
             let mut folders: HashMap<&str, usize> = HashMap::new();
             let mut held: HashMap<(&str, String), &str> = HashMap::new();
-            for (k, entry) in &ix.entries {
+            // every file is read, parsed, written back and validated on several threads; the problems are then
+            // reported in key order, as one thread would
+            let entries: Vec<(&String, &crate::index::Entry)> = ix.entries.iter().collect();
+            let read = crate::fsio::par_map(&entries, |(_, entry)| {
+                let text = std::fs::read_to_string(self.root.join(&entry.path)).ok()?;
+                Some(record::parse(e, &text).map(|fields| {
+                    let standard = record::emit(e, &fields) == text;
+                    let invalid = value::validate(&self.schema, e, &fields);
+                    (fields, standard, invalid)
+                }))
+            });
+            for ((k, entry), read) in entries.into_iter().zip(read) {
                 let path = entry.path.as_str();
                 *folders.entry(path.rsplit_once('/').map_or("", |x| x.0)).or_default() += 1;
                 if let Err(rule) = key::check(e.key_kind, k) {
@@ -174,16 +185,13 @@ impl Store {
                 if e.file.path_of(k).as_deref() != Some(path) {
                     problems.push(problem("misplaced", path, &[("expected", e.file.path_of(k).unwrap_or_default())]));
                 }
-                let text = match std::fs::read_to_string(self.root.join(path)) {
-                    Ok(t) => t,
-                    Err(_) => {
+                let (fields, standard, invalid) = match read {
+                    None => {
                         problems.push(problem("malformed", path, &[("rule", "utf8".into())]));
                         continue;
                     }
-                };
-                let fields = match record::parse(e, &text) {
-                    Ok(f) => f,
-                    Err(m) => {
+                    Some(Ok(x)) => x,
+                    Some(Err(m)) => {
                         problems.push(problem(
                             "malformed",
                             path,
@@ -192,10 +200,10 @@ impl Store {
                         continue;
                     }
                 };
-                if record::emit(e, &fields) != text {
+                if !standard {
                     problems.push(problem("not_standard_form", path, &[]));
                 }
-                for (field, rule) in value::validate(&self.schema, e, &fields) {
+                for (field, rule) in invalid {
                     problems.push(problem("invalid", path, &[("field", field), ("rule", rule.into())]));
                 }
                 for f in &e.fields {

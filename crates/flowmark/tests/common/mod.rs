@@ -76,11 +76,11 @@ pub fn task(title: &str) -> Fields {
     fields(&[("title", s(title))])
 }
 
-/// The stores under `examples/` (copies of private real data, never committed: §19 I): every folder whose
+/// The stores under `private/` (copies of private real data, never committed: §19 I): every folder whose
 /// `index.md` holds an erDiagram. Empty where the copies are not present.
 pub fn example_stores() -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
-    let mut stack = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples")];
+    let mut stack = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../../private")];
     while let Some(d) = stack.pop() {
         let Ok(entries) = fs::read_dir(&d) else { continue };
         if fs::read_to_string(d.join("index.md")).is_ok_and(|t| t.lines().any(|l| l.trim() == "erDiagram")) {

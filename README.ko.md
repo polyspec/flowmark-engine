@@ -3,7 +3,7 @@
 레코드는 markdown 파일이고 스키마는 mermaid 다이어그램인 레코드 저장소다. 사람과 에이전트가 파일을 읽고 고치며,
 git이 이력을 지키고, 엔진이 모든 쓰기를 스키마로 검사한다.
 
-[English](README.md) · 설계: [docs/design.ko.md](docs/design.ko.md)
+[English](README.md) · 설계: [docs/design.ko.md](docs/design.ko.md) · 예제: [게시판](examples/board/README.ko.md)
 
 ## 저장소
 
@@ -14,7 +14,7 @@ git이 이력을 지키고, 엔진이 모든 쓰기를 스키마로 검사한다
 ## 사용
 
 실행 파일 하나가 CLI와 MCP 서버(`flowmark mcp`) 두 얼굴을 갖고, 둘 다 JSON을 주고받는다. 동작은 `schema`, `get`,
-`list`, `insert`, `update`, `delete`, `next`, `check`, `migrate`다.
+`list`, `count`, `insert`, `update`, `delete`, `next`, `check`, `migrate`다.
 
 CLI는 매번 혼자 실행한다. 유일 값을 검사하거나 마지막 rank를 잡는 쓰기는 엔티티 전체를 stat한다(APFS, `insert`:
 레코드 1만 개 약 40ms, 10만 개 약 0.3초). MCP 서버는 OS 변경 알림으로 색인을 메모리에 최신으로 두므로 stat을
@@ -47,5 +47,14 @@ claude mcp add --scope project flowmark -- flowmark --store <저장소 폴더> m
 ```sh
 cargo build --release   # target/release/flowmark
 cargo test              # 필수 시험
-cargo test -- --ignored # examples/의 실제 데이터 사본이 있을 때의 선택 시험
+cargo test -- --ignored # private/의 실제 데이터 사본이 있을 때의 선택 시험
 ```
+
+## CI와 릴리스
+
+검증은 CI가 한다. `.github/workflows/ci.yml`이 Linux, macOS, Windows에서 빌드, 린트, 시험을 하고, 참조 구현의 스키마
+규칙과 모든 스키마가 mermaid로 파싱되는지 확인한다.
+
+- 변경은 pull request로 `main`에 들어간다. pull request에서 CI가 돌고, `main`에 머지할 때는 돌지 않는다.
+- 릴리스는 `Cargo.toml`의 워크스페이스 버전과 같은 태그 `vX.Y.Z`다. 태그가 CI를 돌리고, 모든 작업이 통과하면 각 플랫폼의
+  `flowmark`, `flowmark-sidecar` 실행 파일을 GitHub 릴리스로 낸다.

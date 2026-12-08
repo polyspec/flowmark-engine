@@ -14,6 +14,7 @@ const USAGE: &str = "usage: flowmark [--store <dir>] <operation> …
   schema
   get <entity> <key>
   list <entity> [--where <json>] [--order <field>] [--desc] [--offset <n>] [--limit <n>]
+  count <entity> [--where <json>] [--by <field>]
   insert <entity> <fields-json> [--key <key>]
   update <entity> <key> <patch-json> [--expected <json>]
   delete <entity> <key> [--expected <json>]
@@ -36,7 +37,7 @@ fn cli_args(op: &str, pos: &[String], flags: &Map<String, Json>) -> Result<Json,
     let positional: &[&str] = match op {
         "schema" | "check" | "migrate" => &[],
         "get" | "next" | "delete" => &["entity", "key"],
-        "list" => &["entity"],
+        "list" | "count" => &["entity"],
         "insert" => &["entity", "fields"],
         "update" => &["entity", "key", "patch"],
         _ => return Err(usage(op, "unknown_operation")),
@@ -64,7 +65,7 @@ fn parse_flag(name: &str, value: Option<String>) -> Result<Json, Error> {
             .parse::<u64>()
             .map(Json::from)
             .map_err(|_| usage(name, "integer")),
-        "order" | "key" => Ok(Json::String(value.ok_or_else(|| usage(name, "value"))?)),
+        "order" | "key" | "by" => Ok(Json::String(value.ok_or_else(|| usage(name, "value"))?)),
         _ => Err(usage(name, "unknown_flag")),
     }
 }
@@ -172,7 +173,7 @@ fn handle(root: &std::path::Path, watch: &Watch, req: &Json) -> Option<Json> {
             }
             let args = req["params"].get("arguments").cloned().unwrap_or(json!({}));
             // the schema is read again for each call, so a changed index.md is seen; the index is the watch's
-            let out = Store::open_watched(root, watch.cache.clone()).and_then(|s| api::call(&s, name, &args));
+            let out = Store::open_request(root, watch.cache.clone()).and_then(|s| api::call(&s, name, &args));
             let (body, is_error) = match out {
                 Ok(j) => (j, false),
                 Err(e) => (json!({ "error": e.to_json() }), true),

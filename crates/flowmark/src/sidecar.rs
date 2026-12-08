@@ -84,7 +84,8 @@ impl Sidecar {
                     let rel: Vec<String> = paths
                         .iter()
                         .filter_map(|p| p.strip_prefix(&base).ok())
-                        .map(|p| p.to_string_lossy().into_owned())
+                        // relative with `/` on every platform, as the protocol names paths
+                        .map(|p| p.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"))
                         .collect();
                     if rel.is_empty() && !lost {
                         return;
@@ -126,7 +127,7 @@ impl Sidecar {
         let dir = self.surfaces.get(&surface.to_string()).ok_or_else(|| arg("store", "not_open"))?;
         let mut args: Map<String, Json> = body.as_object().cloned().unwrap_or_default();
         args.remove("operation");
-        let s = Store::open_watched(dir, self.stores[dir].watch.cache.clone())?;
+        let s = Store::open_request(dir, self.stores[dir].watch.cache.clone())?;
         api::call(&s, op, &Json::Object(args))
     }
 

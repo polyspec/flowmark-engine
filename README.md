@@ -3,7 +3,7 @@
 A record store whose records are markdown files and whose schema is a mermaid diagram. People and agents read and
 edit the files; git keeps their history; the engine checks every write against the schema.
 
-[한국어](README.ko.md) · Design: [docs/design.ko.md](docs/design.ko.md)
+[한국어](README.ko.md) · Design: [docs/design.ko.md](docs/design.ko.md) · Example: [a bulletin board](examples/board/README.md)
 
 ## A store
 
@@ -58,6 +58,8 @@ flowmark get task T1
 flowmark update task T1 '{"state":"active"}' --expected '{"state":"open"}'
 flowmark next task T1          # where the state can go, and what each state requires
 flowmark list task --where '{"state":{"in":["open","active"]}}' --order rank --limit 20
+flowmark count task --where '{"state":"open"}'
+flowmark count task --by state
 flowmark delete task T1
 flowmark check                 # every problem of the store; changes nothing
 flowmark migrate [--plan]      # move the records to a changed schema
@@ -96,5 +98,14 @@ claude mcp add --scope project flowmark -- flowmark --store <store folder> mcp
 ```sh
 cargo build --release   # target/release/flowmark
 cargo test              # the required tests
-cargo test -- --ignored # the optional tests on the real-data copies in examples/, when present
+cargo test -- --ignored # the optional tests on the real-data copies in private/, when present
 ```
+
+## CI and releases
+
+Verification is CI's: `.github/workflows/ci.yml` builds, lints and tests on Linux, macOS and Windows, checks the
+reference schema rules and that every schema parses in mermaid.
+
+- A change goes to `main` by a pull request; the pull request runs CI, and the merge to `main` does not.
+- A release is a tag `vX.Y.Z` equal to the workspace version in `Cargo.toml`. The tag runs CI, and when every job
+  passes it releases: the `flowmark` and `flowmark-sidecar` binaries of each platform on a GitHub release.
