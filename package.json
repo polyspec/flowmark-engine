@@ -2,7 +2,13 @@
   "name": "@soksak/sidecar-flowmark-engine",
   "version": "0.0.1",
   "description": "flowmark as a sidecar: markdown record stores under a project folder, over lines of JSON on stdio",
+  "repository": "https://github.com/polyspec/flowmark-engine",
   "private": true,
-  "files": ["sidecar.json", "target/release/flowmark-sidecar"],
-  "scripts": { "build": "cargo build --release --bin flowmark-sidecar" }
+  "files": [
+    "sidecar.json",
+    "target/release/flowmark-sidecar"
+  ],
+  "scripts": {
+    "build": "cargo build --release --bin flowmark-sidecar"
+  }
 }
