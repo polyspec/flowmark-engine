@@ -14,7 +14,7 @@ const USAGE: &str = "usage: flowmark [--store <dir>] <operation> …
   schema
   get <entity> <key>
   list <entity> [--where <json>] [--order <field>] [--desc] [--offset <n>] [--limit <n>]
-  count <entity> [--where <json>]
+  count <entity> [--where <json>] [--by <field>]
   insert <entity> <fields-json> [--key <key>]
   update <entity> <key> <patch-json> [--expected <json>]
   delete <entity> <key> [--expected <json>]
@@ -65,7 +65,7 @@ fn parse_flag(name: &str, value: Option<String>) -> Result<Json, Error> {
             .parse::<u64>()
             .map(Json::from)
             .map_err(|_| usage(name, "integer")),
-        "order" | "key" => Ok(Json::String(value.ok_or_else(|| usage(name, "value"))?)),
+        "order" | "key" | "by" => Ok(Json::String(value.ok_or_else(|| usage(name, "value"))?)),
         _ => Err(usage(name, "unknown_flag")),
     }
 }

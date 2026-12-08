@@ -80,6 +80,7 @@ The first post of the board.
 | Posts and comments get their key when written | `timekey`: the time to the microsecond; keys a store's engine makes sort in the order they were made |
 | A board lists its posts newest first, 20 a page, with page numbers | `list` ordered by the key descending, with `offset` and `limit`; `count` for the number of pages |
 | Tabs for published, drafts and hidden; a tag or an author narrows the list | `list` and `count` with a filter: a value, or a value a list field holds (`tags`) |
+| The tabs' counts, each board's count on the home page and each post's comments | `count` by a field (`state`, `board`, `post`): every value's count in one pass |
 | A post starts as a draft or published, and moves by buttons | the state diagram: start states, edges; `next` gives the moves and what each needs |
 | A published post needs a body; the publish button of a draft without one says so | the invariant `required in published` |
 | Comments, and replies to comments to any depth | references: a comment points at its post, a reply at its comment; a reference to nothing is refused |

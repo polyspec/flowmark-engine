@@ -31,8 +31,8 @@ pub const OPERATIONS: &[Operation] = &[
     ),
     (
         "count",
-        "How many records `list` pages through with this `where` (the same as list's).",
-        &[("entity", "string", true), ("where", "object", false)],
+        "How many records `list` pages through with this `where` (the same as list's). With `by`, a field that holds one value, also how many hold each value of it, counted in the same pass; `value` null counts the records without one.",
+        &[("entity", "string", true), ("where", "object", false), ("by", "string", false)],
     ),
     (
         "insert",
@@ -281,7 +281,19 @@ pub fn call(store: &Store, op: &str, args: &Json) -> Result<Json> {
                 Some(m) => read_where(e, m)?,
                 None => Vec::new(),
             };
-            Ok(json!({ "count": store.count(entity, &filter)? }))
+            match args.get("by") {
+                None | Some(Json::Null) => Ok(json!({ "count": store.count(entity, &filter)? })),
+                Some(Json::String(by)) => {
+                    let groups = store.count_by(entity, &filter, by)?;
+                    let total: usize = groups.iter().map(|(_, n)| n).sum();
+                    let by: Vec<Json> = groups
+                        .into_iter()
+                        .map(|(v, n)| json!({ "value": v.as_ref().map_or(Json::Null, value::to_json), "count": n }))
+                        .collect();
+                    Ok(json!({ "count": total, "by": by }))
+                }
+                _ => Err(arg_err("by", "string")),
+            }
         }
         "insert" => {
             let entity = s(args, "entity")?;

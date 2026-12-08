@@ -54,7 +54,7 @@ fn run(root: PathBuf, addr: &str, seed: usize) -> Result<(), Box<dyn std::error:
         std::fs::write(&index, board::SCHEMA)?;
     }
     let root = std::fs::canonicalize(&root)?;
-    // the watch starts first, so it takes in the seed's changes while they are made, not on the first request
+    // the watch starts first, so that no change made after the index is read is missed
     let watch = Watch::start(&root).map_err(|e| e.to_json().to_string())?;
     let st = Store::open(&root).map_err(|e| e.to_json().to_string())?;
     if seed > 0 {
@@ -62,6 +62,15 @@ fn run(root: PathBuf, addr: &str, seed: usize) -> Result<(), Box<dyn std::error:
         let from = board::seed(&st, seed).map_err(|e| e.to_json().to_string())?;
         eprintln!("board: wrote Post {from} to Post {} in {:.1?}", from + seed - 1, t.elapsed());
     }
+    drop(st);
+    // every entity's index is read before the server takes a request, so the first request does not pay for it
+    let t = std::time::Instant::now();
+    let st = Store::open_watched(&root, watch.cache.clone()).map_err(|e| e.to_json().to_string())?;
+    let mut records = 0;
+    for e in &st.schema.entities {
+        records += st.count(&e.name, &[]).map_err(|e| e.to_json().to_string())?;
+    }
+    eprintln!("board: read the index of {records} records in {:.1?}", t.elapsed());
     drop(st);
     let server = Server::http(addr).map_err(|e| e.to_string())?;
     eprintln!("board: {} on http://{addr}/", root.display());

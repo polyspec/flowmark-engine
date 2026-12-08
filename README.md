@@ -59,6 +59,7 @@ flowmark update task T1 '{"state":"active"}' --expected '{"state":"open"}'
 flowmark next task T1          # where the state can go, and what each state requires
 flowmark list task --where '{"state":{"in":["open","active"]}}' --order rank --limit 20
 flowmark count task --where '{"state":"open"}'
+flowmark count task --by state
 flowmark delete task T1
 flowmark check                 # every problem of the store; changes nothing
 flowmark migrate [--plan]      # move the records to a changed schema

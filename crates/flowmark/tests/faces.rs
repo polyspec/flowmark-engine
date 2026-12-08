@@ -58,6 +58,9 @@ fn every_operation_through_the_cli() {
     assert_eq!((code, out), (0, json!({ "count": 2 })));
     let (out, _) = cli(root, &["count", "task", "--where", r#"{"parent":"T1"}"#]);
     assert_eq!(out, json!({ "count": 1 }));
+    let (out, code) = cli(root, &["count", "task", "--by", "state"]);
+    let by = json!([{ "value": "active", "count": 1 }, { "value": "open", "count": 1 }]);
+    assert_eq!((code, out), (0, json!({ "count": 2, "by": by })));
     let (out, _) = cli(root, &["list", "task", "--order", "points", "--desc", "--limit", "1"]);
     assert_eq!((out["records"][0]["key"].as_str(), out["has_more"].as_bool()), (Some("T1"), Some(true)));
 
@@ -171,6 +174,8 @@ fn every_operation_through_mcp() {
     assert_eq!(keys, ["T1", "T2"]);
     let (out, _) = m.tool("count", json!({ "entity": "task" }));
     assert_eq!(out, json!({ "count": 2 }));
+    let (out, _) = m.tool("count", json!({ "entity": "task", "by": "state", "where": { "state": "open" } }));
+    assert_eq!(out, json!({ "count": 1, "by": [{ "value": "open", "count": 1 }] }));
     let (out, _) = m.tool("check", json!({}));
     assert_eq!(out["records"], 2);
     let (out, _) = m.tool("migrate", json!({ "plan": true }));

@@ -712,6 +712,57 @@ impl Store {
         })
     }
 
+    /// `count`, split by the value of one frontmatter field that holds one value, in one pass: each value with
+    /// its count, in the field's order, and last the records with no value (a file that does not read has none).
+    /// The counts add up to `count` with the same filter.
+    pub fn count_by(&self, entity: &str, filter: &[(String, Pred)], by: &str) -> Result<Vec<(Option<Value>, usize)>> {
+        self.not_migrating()?;
+        self.caught_up()?;
+        let e = self.entity(entity)?;
+        Self::check_filter(e, filter)?;
+        match e.field(by) {
+            Some(f) if f.place == Place::Front && !f.list => {}
+            Some(f) if f.place == Place::Front => return Err(invalid("", by, "count_by_list")),
+            _ => return Err(invalid("", by, "count_by_field")),
+        }
+        // a value as a hash key: a real by its bits, so that each value is one group
+        #[derive(PartialEq, Eq, Hash)]
+        enum K<'a> {
+            Str(&'a str),
+            Int(i64),
+            Real(u64),
+            Bool(bool),
+            None,
+        }
+        self.with_index(e, |ix| {
+            let mut groups: HashMap<K, (Option<&Value>, usize)> = HashMap::new();
+            for x in ix.entries.values() {
+                let front = x.front.as_ref().ok();
+                if !filter.is_empty() && !front.is_some_and(|f| filter.iter().all(|(n, p)| matches(f.get(n), p))) {
+                    continue;
+                }
+                let v = norm(front.and_then(|f| f.get(by)));
+                let k = match v {
+                    Some(Value::Str(x)) => K::Str(x),
+                    Some(Value::Int(x)) => K::Int(*x),
+                    Some(Value::Real(x)) => K::Real(x.to_bits()),
+                    Some(Value::Bool(x)) => K::Bool(*x),
+                    // a field that holds one value holds no list
+                    Some(Value::List(_)) | None => K::None,
+                };
+                groups.entry(k).or_insert((v, 0)).1 += 1;
+            }
+            let mut counts: Vec<(Option<&Value>, usize)> = groups.into_values().collect();
+            counts.sort_by(|(a, _), (b, _)| match (a, b) {
+                (Some(x), Some(y)) => cmp_value(x, y),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            });
+            counts.into_iter().map(|(v, n)| (v.cloned(), n)).collect()
+        })
+    }
+
     /// A filter's fields are frontmatter fields, each with a predicate its type takes.
     fn check_filter(e: &Entity, filter: &[(String, Pred)]) -> Result<()> {
         for (name, pred) in filter {

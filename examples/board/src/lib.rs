@@ -223,9 +223,14 @@ fn home(st: &Store, error: Option<String>) -> Response {
     if list.is_empty() {
         h += "<p>No boards yet.</p>\n";
     } else {
+        // the published posts of every board, counted by board in one pass
+        let counts = match st.count_by("post", &[("state".into(), is("published"))], "board") {
+            Ok(c) => c,
+            Err(e) => return failure(&e),
+        };
         h += "<table>\n<tr><th>Board</th><th>Posts</th><th></th></tr>\n";
         for (i, (k, f)) in list.iter().enumerate() {
-            let n = st.count("post", &[("board".into(), is(k)), ("state".into(), is("published"))]).unwrap_or(0);
+            let n = counts.iter().find(|(v, _)| matches!(v, Some(Value::Str(b)) if b == k)).map_or(0, |x| x.1);
             let mv = |dir: &str, label: &str| {
                 format!(
                     "<form class=\"inline\" method=\"post\" action=\"/boards/{}/move\">\
@@ -374,14 +379,16 @@ fn show_board(st: &Store, id: &str, q: &str) -> Response {
     if !author.is_empty() {
         filter.push(("author".into(), is(author)));
     }
-    // each state's count, for the tabs; the list's own count is its tab's unless a tag or an author narrows it
-    let mut tabs = Vec::new();
-    for s in ["published", "draft", "hidden"] {
-        match st.count("post", &[("board".into(), is(id)), ("state".into(), is(s))]) {
-            Ok(c) => tabs.push((s, c)),
-            Err(e) => return failure(&e),
-        }
-    }
+    // each state's count, for the tabs, in one pass (count by state); the list's own count is its tab's unless a
+    // tag or an author narrows it
+    let by_state = match st.count_by("post", &[("board".into(), is(id))], "state") {
+        Ok(b) => b,
+        Err(e) => return failure(&e),
+    };
+    let tabs: Vec<(&str, usize)> = ["published", "draft", "hidden"]
+        .into_iter()
+        .map(|s| (s, by_state.iter().find(|(v, _)| v.as_ref() == Some(&Value::Str(s.into()))).map_or(0, |x| x.1)))
+        .collect();
     let total = match (tag.is_empty() && author.is_empty(), tabs.iter().find(|(s, _)| *s == state)) {
         (true, Some((_, c))) => *c,
         _ => match st.count("post", &filter) {
@@ -431,11 +438,20 @@ fn show_board(st: &Store, id: &str, q: &str) -> Response {
         h += "<p>No posts.</p>\n";
     } else {
         h += "<table>\n<tr><th>Title</th><th>Author</th><th>Tags</th><th>Written</th></tr>\n";
+        // the comments of the page's posts, counted by post in one pass
+        let shown = Pred::In(p.items.iter().map(|i| Value::Str(i.key.clone())).collect());
+        let counts = match st.count_by("comment", &[("post".into(), shown)], "post") {
+            Ok(c) => c,
+            Err(e) => return failure(&e),
+        };
         for item in &p.items {
             let k = esc(&item.key);
             match &item.record {
                 Ok(f) => {
-                    let comments = st.count("comment", &[("post".into(), is(&item.key))]).unwrap_or(0);
+                    let comments = counts
+                        .iter()
+                        .find(|(v, _)| matches!(v, Some(Value::Str(k)) if *k == item.key))
+                        .map_or(0, |x| x.1);
                     let tags: String = texts(f, "tags")
                         .iter()
                         .map(|t| format!("<a class=\"tag\" href=\"{}\">{}</a>", esc(&url(state, t, author, 1)), esc(t)))

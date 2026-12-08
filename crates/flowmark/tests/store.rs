@@ -258,6 +258,17 @@ fn list_filters_orders_and_pages() {
     assert_eq!(st.count("task", &[("tags".into(), Pred::Contains(s("x")))]).unwrap(), 2);
     assert_eq!(st.count("task", &[("points".into(), Pred::Missing)]).unwrap(), 1);
     assert!(st.count("task", &[("title".into(), Pred::Missing)]).is_err());
+    // count by a field: each value in its order, no value last, in one pass; the counts add up to count
+    let by = |f: Vec<(String, Pred)>, field: &str| st.count_by("task", &f, field);
+    let int = |n| Some(Value::Int(n));
+    assert_eq!(by(vec![], "points").unwrap(), [(int(1), 1), (int(2), 1), (int(3), 1), (None, 1)]);
+    assert_eq!(by(vec![("tags".into(), Pred::Contains(s("x")))], "points").unwrap(), [(int(1), 1), (int(3), 1)]);
+    assert_eq!(by(vec![("points".into(), Pred::Missing)], "points").unwrap(), [(None, 1)]);
+    assert_eq!(by(vec![("points".into(), Pred::In(vec![Value::Int(9)]))], "points").unwrap(), []);
+    assert_eq!(by(vec![], "tags").unwrap_err().to_json()["rule"], "count_by_list");
+    assert_eq!(by(vec![], "title").unwrap_err().to_json()["rule"], "count_by_field");
+    assert_eq!(by(vec![], "nope").unwrap_err().to_json()["rule"], "count_by_field");
+    assert!(by(vec![("title".into(), Pred::Missing)], "points").is_err(), "the filter is checked as count's");
     // refused queries
     assert!(st.list("task", &q(vec![("title", Pred::Missing)], None, 0, 1)).is_err(), "a placed field is not indexed");
     assert!(st.list("task", &q(vec![("points", Pred::Contains(Value::Int(1)))], None, 0, 1)).is_err());
@@ -268,6 +279,11 @@ fn list_filters_orders_and_pages() {
     assert_eq!(keys(&page.items), ["A", "B", "C", "D"]);
     assert!(matches!(page.items[1].record, Err(Error::Malformed { .. })));
     assert_eq!(st.count("task", &[]).unwrap(), 4, "it counts, as it keeps its place");
+    assert_eq!(
+        st.count_by("task", &[], "points").unwrap(),
+        [(Some(Value::Int(1)), 1), (Some(Value::Int(2)), 1), (Some(Value::Int(3)), 1), (None, 1)],
+        "with no value"
+    );
 }
 
 #[test]
