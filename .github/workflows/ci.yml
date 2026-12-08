@@ -48,12 +48,10 @@ jobs:
           node-version: 22
       # --prefix: the root's package.json would otherwise take the modules, out of the script's reach
       - run: npm install --prefix tests/mermaid --no-save --no-package-lock mermaid@11.12.0 jsdom@26
+      # every markdown file of the repository that holds a mermaid block, each block of it
       - name: parse
         shell: bash
-        run: |
-          out=$(node tests/mermaid/schemas.mjs examples/board/index.md examples/board/README.md examples/board/README.ko.md)
-          echo "$out"
-          ! grep -q FAIL <<<"$out"
+        run: git ls-files '*.md' | xargs grep -l '^```mermaid' | xargs node tests/mermaid/schemas.mjs
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
