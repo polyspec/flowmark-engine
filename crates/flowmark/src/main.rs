@@ -22,9 +22,12 @@ const USAGE: &str = "usage: flowmark [--store <dir>] <operation> …
   check
   migrate [--plan]
   mcp      the MCP server over stdio; it also serves the CLI while it runs
-  serve    serve the CLI: answer it from a watched index until ended
+  serve [--auto]
+           serve the CLI: answer it from a watched index until ended; with --auto (how the CLI starts it) only if
+           no one else serves the store, until the store is gone or a CLI of another version asks
 
-A CLI call is answered by the store's server when one runs, and runs itself otherwise.";
+A CLI call is answered by the store's server. When none runs, the CLI starts one with `serve --auto` and asks
+it; with FLOWMARK_NO_AUTOSERVE set, it runs the operation itself instead.";
 
 fn usage(name: &str, rule: &'static str) -> Error {
     Error::Argument { name: name.to_string(), rule }
@@ -60,7 +63,7 @@ fn cli_args(op: &str, pos: &[String], flags: &Map<String, Json>) -> Result<Json,
 
 fn parse_flag(name: &str, value: Option<String>) -> Result<Json, Error> {
     match name {
-        "desc" | "plan" => Ok(Json::Bool(true)),
+        "desc" | "plan" | "auto" => Ok(Json::Bool(true)),
         "where" | "expected" => parse_json(name, &value.ok_or_else(|| usage(name, "value"))?),
         "offset" | "limit" => value
             .ok_or_else(|| usage(name, "value"))?
@@ -93,7 +96,7 @@ fn run_cli(argv: Vec<String>) -> Result<(Json, i32), Error> {
                 store = Some(PathBuf::from(it.next().ok_or_else(|| usage("store", "value"))?));
                 continue;
             }
-            let takes = !matches!(name, "desc" | "plan");
+            let takes = !matches!(name, "desc" | "plan" | "auto");
             let v = if takes { it.next() } else { None };
             flags.insert(name.to_string(), parse_flag(name, v)?);
         } else {
@@ -103,18 +106,27 @@ fn run_cli(argv: Vec<String>) -> Result<(Json, i32), Error> {
     let Some(op) = pos.first().cloned() else { return Err(usage("operation", "required")) };
     let root = store_root(store)?;
     if op == "mcp" || op == "serve" {
+        let auto = op == "serve" && flags.remove("auto").is_some();
         if pos.len() != 1 || !flags.is_empty() {
             return Err(usage(&op, "positional_count"));
         }
         let root = std::fs::canonicalize(&root).map_err(|e| Error::io(&root, "open", e))?;
         let watch = Arc::new(Watch::start(&root)?);
-        if op == "serve" {
+        if auto {
+            // one line for the CLI that started it, and nothing after: that CLI has ended by then
+            serve::serve(&root, watch, serve::Mode::Auto, |sock| match sock {
+                Some(sock) => println!("{}", json!({ "serving": sock.to_string_lossy() })),
+                None => println!("{}", json!({ "served": "by another" })),
+            })?;
+        } else if op == "serve" {
             println!("{}", json!({ "waiting": root.to_string_lossy() }));
-            serve::serve(&root, watch, |sock| println!("{}", json!({ "serving": sock.to_string_lossy() })))?;
+            serve::serve(&root, watch, serve::Mode::Wait, |sock| {
+                println!("{}", json!({ "serving": sock.map(|s| s.to_string_lossy().into_owned()) }));
+            })?;
         } else {
             let (r, w) = (root.clone(), watch.clone());
             // the CLI's server, once no other process serves the store; it ends with this process
-            std::thread::spawn(move || serve::serve(&r, w, |_| {}));
+            std::thread::spawn(move || serve::serve(&r, w, serve::Mode::Wait, |_| {}));
             mcp(&root, &watch)?;
         }
         return Ok((Json::Null, 0));
@@ -124,8 +136,43 @@ fn run_cli(argv: Vec<String>) -> Result<(Json, i32), Error> {
     if let Some(answer) = serve::request(&root, &op, &args) {
         return answer;
     }
+    if std::env::var_os("FLOWMARK_NO_AUTOSERVE").is_none()
+        && start_server(&root)
+        && let Some(answer) = serve::request(&root, &op, &args)
+    {
+        return answer;
+    }
     let s = Store::open(&root)?;
     Ok(serve::run(&s, &op, &args))
+}
+
+/// Start the store's server (`serve --auto`) and wait for its line: `true` once a server serves the store, by this
+/// one or another. The line is the event; a server that cannot start ends, and the end of its output is the event.
+fn start_server(root: &std::path::Path) -> bool {
+    use std::process::{Command, Stdio};
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let mut cmd = Command::new(exe);
+    cmd.arg("--store").arg(root).args(["serve", "--auto"]);
+    // no handle on the CLI's terminal or folder: the server outlives the CLI, and a process's folder cannot be
+    // removed on Windows
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).current_dir(std::env::temp_dir());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // its own process group: the terminal's interrupt of the CLI does not reach it
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    let Ok(mut child) = cmd.spawn() else { return false };
+    let mut line = String::new();
+    let read = child.stdout.take().map(|o| std::io::BufReader::new(o).read_line(&mut line));
+    matches!(read, Some(Ok(n)) if n > 0)
 }
 
 fn tools() -> Json {

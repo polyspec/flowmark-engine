@@ -7,8 +7,11 @@
 //! path can pass), named by a hash of the store's path; the request names the store and the engine's version, and
 //! a server refuses another of either, so a CLI never takes an answer meant for another store or engine.
 //!
-//! A CLI with no server to answer runs the operation itself. Nothing is retried after a request was sent: a write
-//! the server may have done is reported as the I/O error it is.
+//! A CLI with no server to answer starts one (`Mode::Auto`) and asks it, as git starts its fsmonitor daemon: the
+//! first call pays for reading the store, and every later one is answered from the watched index. That server
+//! lives until the store is gone (its `index.md` is no longer a file, which the watch reports) or a CLI of another
+//! engine version asks it, which it answers by ending, so the next CLI starts a server of its own version. Nothing
+//! is retried after a request was sent: a write the server may have done is reported as the I/O error it is.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -102,12 +105,22 @@ pub fn request(root: &Path, op: &str, args: &Json) -> Option<Result<(Json, i32)>
     }
 }
 
+/// How a server takes the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Wait for the serve lock, and serve until ended (`flowmark serve`, `flowmark mcp`).
+    Wait,
+    /// Started by a CLI: serve only if no one else does, until the store is gone or another engine version asks.
+    Auto,
+}
+
 /// Answer one connection: one request, one answer.
-fn answer(root: &Path, watch: &Watch, stream: UnixStream) -> std::io::Result<()> {
+fn answer(root: &Path, watch: &Watch, mode: Mode, stream: UnixStream) -> std::io::Result<()> {
     let mut line = String::new();
     BufReader::new(&stream).read_line(&mut line)?;
     let req: Json = serde_json::from_str(&line).map_err(std::io::Error::other)?;
-    let a = if req["flowmark"] != VERSION {
+    let other = req["flowmark"] != VERSION;
+    let a = if other {
         json!({ "refused": "version" })
     } else if req["root"].as_str() != Some(&*root.to_string_lossy()) {
         json!({ "refused": "root" })
@@ -121,35 +134,67 @@ fn answer(root: &Path, watch: &Watch, stream: UnixStream) -> std::io::Result<()>
     };
     let mut w = &stream;
     writeln!(w, "{a}")?;
-    w.flush()
+    w.flush()?;
+    if other && mode == Mode::Auto {
+        // a server the CLI started gives way to the CLI's engine: the next call starts one of its version
+        end(root);
+    }
+    Ok(())
 }
 
-/// Serve the store at `root` (a canonical path) with `watch`'s index: wait until this process holds the store's
-/// serve lock, then answer the socket. `ready` is told the socket's path once it answers. Returns only on an error.
-pub fn serve(root: &Path, watch: std::sync::Arc<Watch>, ready: impl FnOnce(&Path)) -> Result<()> {
+/// End a server the CLI started: its socket goes with it, so no CLI connects to a socket no one answers.
+fn end(root: &Path) -> ! {
+    if let Some(sock) = socket_path(root) {
+        let _ = fs::remove_file(sock);
+    }
+    std::process::exit(0)
+}
+
+/// Serve the store at `root` (a canonical path) with `watch`'s index: take the store's serve lock (waiting for it,
+/// or in `Mode::Auto` only if it is free), then answer the socket. `ready` is told the socket's path once it
+/// answers, or `None` when another server holds the lock in `Mode::Auto`, and this returns. Otherwise it returns
+/// only on an error.
+pub fn serve(root: &Path, watch: std::sync::Arc<Watch>, mode: Mode, ready: impl FnOnce(Option<&Path>)) -> Result<()> {
     let sock = socket_path(root).ok_or_else(|| Error::io(root, "socket", std::io::ErrorKind::NotFound.into()))?;
     let dir = root.join(STATE_DIR);
     fs::create_dir_all(&dir).map_err(|e| Error::io(&dir, "create_dir", e))?;
     let lp = dir.join("serve.lock");
     let lock: File =
         OpenOptions::new().create(true).truncate(false).write(true).open(&lp).map_err(|e| Error::io(&lp, "open", e))?;
-    // the OS's blocking lock: it returns when no other server of the store holds it
-    lock.lock().map_err(|e| Error::io(&lp, "lock", e))?;
+    match mode {
+        // the OS's blocking lock: it returns when no other server of the store holds it
+        Mode::Wait => lock.lock().map_err(|e| Error::io(&lp, "lock", e))?,
+        Mode::Auto => match lock.try_lock() {
+            Ok(()) => {
+                let r = root.to_path_buf();
+                watch.on_gone(move || end(&r));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                ready(None);
+                return Ok(());
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(Error::io(&lp, "lock", e)),
+        },
+    }
     // a socket left by a server that ended without removing it; the lock says none is using it
     let _ = fs::remove_file(&sock);
-    // read every entity's index now, so the first request does not pay for it
-    if let Ok(st) = Store::open_watched(root, watch.cache.clone()) {
-        for e in &st.schema.entities {
-            let _ = st.index(e);
-        }
-    }
     let listener = UnixListener::bind(&sock).map_err(|e| Error::io(&sock, "bind", e))?;
-    ready(&sock);
+    ready(Some(&sock));
+    // read every entity's index now, beside the first requests: a CLI that started this server waits for no
+    // entity but its own, and later requests find every index read
+    let (r, w) = (root.to_path_buf(), watch.clone());
+    std::thread::spawn(move || {
+        if let Ok(st) = Store::open_watched(&r, w.cache.clone()) {
+            for e in &st.schema.entities {
+                let _ = st.index(e);
+            }
+        }
+    });
     for conn in listener.incoming() {
         let Ok(stream) = conn else { continue };
         let (root, watch) = (root.to_path_buf(), watch.clone());
         std::thread::spawn(move || {
-            let _ = answer(&root, &watch, stream);
+            let _ = answer(&root, &watch, mode, stream);
         });
     }
     drop(lock);

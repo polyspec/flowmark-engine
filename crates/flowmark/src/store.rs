@@ -2,10 +2,10 @@
 //! the store's write lock (§9); reads take no lock.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use crate::error::{Error, Referrer, Result};
@@ -24,6 +24,10 @@ pub struct Store {
     pub schema: Schema,
     pub(crate) schema_text: String,
     pub(crate) cache: Option<Arc<Cache>>,
+    /// A store without a watch, during a write: the index of each entity, read at its first check, so that every
+    /// check of one write sees one moment. Engine writers wait for the lock; a hand edit after that moment is as
+    /// late for the write as one after its last check.
+    held: Mutex<Option<HashMap<String, EntityIndex>>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -119,7 +123,7 @@ impl Store {
             rule: e.rule.code(),
             subject: e.subject,
         })?;
-        Ok(Store { root, schema, schema_text: text, cache: None })
+        Ok(Store { root, schema, schema_text: text, cache: None, held: Mutex::new(None) })
     }
 
     /// Open the store with the in-memory index of a watch (§10).
@@ -166,7 +170,11 @@ impl Store {
         fsio::clean_tmp(&self.root)?;
         // a watched store's checks look up its cache: first every change before the lock reaches it, once per write
         self.caught_up()?;
-        f()
+        let hold = |v| *self.held.lock().unwrap_or_else(|p| p.into_inner()) = v;
+        hold(Some(HashMap::new()));
+        let out = f();
+        hold(None);
+        out
     }
 
     /// Bring a watched store's cache up to now (`Cache::sync`), so that a read sees every change made before it,
@@ -190,7 +198,19 @@ impl Store {
     fn with_index_now<T>(&self, e: &Entity, f: impl FnOnce(&EntityIndex) -> T) -> Result<T> {
         match self.cache.as_deref() {
             Some(c) => c.with(&self.root, e, f),
-            None => Ok(f(&index::current(&self.root, e, None)?)),
+            None => {
+                let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+                match held.as_mut() {
+                    // a write reads the index once, for all its checks
+                    Some(h) => {
+                        if !h.contains_key(&e.name) {
+                            h.insert(e.name.clone(), index::current(&self.root, e, None)?);
+                        }
+                        Ok(f(&h[&e.name]))
+                    }
+                    None => Ok(f(&index::current(&self.root, e, None)?)),
+                }
+            }
         }
     }
 

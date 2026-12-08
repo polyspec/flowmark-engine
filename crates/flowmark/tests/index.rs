@@ -39,8 +39,9 @@ enum Op {
     Insert(u8, i64),
     Update(u8, i64),
     Delete(u8),
-    HandWrite(u8, String),
-    HandRemove(u8),
+    /// By hand, in `tasks/` or in `tasks/sub/`: the second makes a key that two files hold.
+    HandWrite(bool, u8, String),
+    HandRemove(bool, u8),
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -49,8 +50,10 @@ fn op() -> impl Strategy<Value = Op> {
         (0u8..6, any::<i64>()).prop_map(|(k, p)| Op::Update(k, p)),
         (0u8..6).prop_map(Op::Delete),
         (0u8..6, "(---\nstate: open\n(slug: s[0-2]\n)?(rank: [a-c]\n)?(parent: T[0-5]\n)?---\n\n)?# [a-z]{1,8}\n")
-            .prop_map(|(k, t)| Op::HandWrite(k, t)),
-        (0u8..6).prop_map(Op::HandRemove),
+            .prop_map(|(k, t)| Op::HandWrite(false, k, t)),
+        (0u8..6, "---\nstate: open\n---\n\n# [a-z]{1,8}\n").prop_map(|(k, t)| Op::HandWrite(true, k, t)),
+        (0u8..6).prop_map(|k| Op::HandRemove(false, k)),
+        (0u8..6).prop_map(|k| Op::HandRemove(true, k)),
     ]
 }
 
@@ -76,13 +79,15 @@ fn apply(st: &Store, root: &std::path::Path, o: Op) {
             st.update("task", &key(k), &patch, &Patch::new()).map(|_| ())
         }
         Op::Delete(k) => st.delete("task", &key(k), &Patch::new()),
-        Op::HandWrite(k, t) => {
-            fs::create_dir_all(root.join("tasks")).unwrap();
-            fs::write(root.join(format!("tasks/{}.md", key(k))), t).unwrap();
+        Op::HandWrite(sub, k, t) => {
+            let dir = root.join(if sub { "tasks/sub" } else { "tasks" });
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(format!("{}.md", key(k))), t).unwrap();
             Ok(())
         }
-        Op::HandRemove(k) => {
-            let _ = fs::remove_file(root.join(format!("tasks/{}.md", key(k))));
+        Op::HandRemove(sub, k) => {
+            let dir = root.join(if sub { "tasks/sub" } else { "tasks" });
+            let _ = fs::remove_file(dir.join(format!("{}.md", key(k))));
             Ok(())
         }
     };
@@ -103,6 +108,7 @@ proptest! {
             let fresh = index::scan(dir.path(), &e, None).unwrap();
             prop_assert_eq!(&kept.entries, &fresh.entries);
             prop_assert_eq!(&kept.lookup, &fresh.lookup);
+            prop_assert_eq!(&kept.duplicates, &fresh.duplicates);
         }
     }
 
@@ -121,6 +127,7 @@ proptest! {
             let fresh = index::scan(&root, &e, None).unwrap();
             prop_assert_eq!(&kept.entries, &fresh.entries);
             prop_assert_eq!(&kept.lookup, &fresh.lookup);
+            prop_assert_eq!(&kept.duplicates, &fresh.duplicates);
         }
     }
 }

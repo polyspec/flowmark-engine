@@ -1,5 +1,5 @@
 //! The index (design §10): per entity, each record's path, size, mtime, content hash and frontmatter values, kept in
-//! `.flowmark/index/<entity>.json`. It is derived (K1): any entry can be thrown away and read again from its file.
+//! `.flowmark/index/<entity>.idx`. It is derived (K1): any entry can be thrown away and read again from its file.
 //!
 //! A process that opens the store reads the index file once and stats every record; a file whose size or mtime
 //! changed is read again, and so is a file whose mtime is not strictly before the scan that recorded it (the racy
@@ -13,8 +13,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-
-use serde_json::{Value as Json, json};
 
 use crate::error::{Error, Result};
 use crate::fsio::{self, STATE_DIR};
@@ -165,8 +163,7 @@ pub fn schema_hash(e: &Entity) -> u64 {
 
 fn stat(path: &Path) -> std::io::Result<(u64, u128)> {
     let m = fs::symlink_metadata(path)?;
-    let mtime = m.modified()?.duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    Ok((m.len(), mtime))
+    fsio::stat_of(&m).ok_or_else(|| std::io::Error::other("no mtime"))
 }
 
 fn front_of(e: &Entity, text: &str) -> std::result::Result<Fields, Malformed> {
@@ -217,73 +214,211 @@ pub fn scan(root: &Path, e: &Entity, old: Option<&EntityIndex>) -> Result<Entity
     refresh(root, e, old.cloned()).map(|(ix, _)| ix)
 }
 
-/// `scan` that takes the old index, moving its entries instead of copying them, and says whether the result
-/// differs from it (an entry read again, added or gone, or a racy entry whose recheck moves the scan time).
+/// `scan` that takes the old index and changes it in place: an unchanged entry stays as it is, with its share of
+/// the lookups, and only the files that changed, came or went are put or taken. Says whether the result differs
+/// from `old` (an entry read again, added or gone, or a racy entry whose recheck moves the scan time).
 pub fn refresh(root: &Path, e: &Entity, old: Option<EntityIndex>) -> Result<(EntityIndex, bool)> {
     let hash = schema_hash(e);
-    let mut old = old.filter(|o| o.schema_hash == hash);
+    // the old index is changed in place only when it holds no duplicate: which file of a key is the record then
+    // depends on the order of the walk, which a scan from nothing settles
+    let old = old.filter(|o| o.schema_hash == hash && o.duplicates.is_empty());
+    let mut stale = old.is_none();
     let old_scanned = old.as_ref().map_or(0, |o| o.scanned_ns);
-    let scanned_ns = now_ns();
-    let w = fsio::walk(root, e.file.folder())?;
-    let mut symlinks = w.symlinks;
+    let mut ix = old.unwrap_or_else(|| EntityIndex { schema_hash: hash, ..Default::default() });
+    ix.scanned_ns = now_ns();
+    let (found, mut symlinks) = fsio::walk_stat(root, e.file.folder())?;
     symlinks.sort();
-    let mut stale = old.as_ref().is_none_or(|o| o.symlinks != symlinks || !o.duplicates.is_empty());
-    let mut ix = EntityIndex { schema_hash: hash, scanned_ns, symlinks, ..Default::default() };
-    for (rel, key) in w.records {
-        let p = root.join(&rel);
-        let prior = old.as_mut().and_then(|o| o.entries.remove(&key));
-        let reuse = match (prior, stat(&p)) {
-            (Some(x), Ok((size, mtime))) if x.path == rel && x.size == size && x.mtime_ns == mtime => {
+    stale |= ix.symlinks != symlinks;
+    ix.symlinks = symlinks;
+    let mut seen: HashSet<&str> = HashSet::with_capacity(found.len());
+    for f in &found {
+        let first = seen.insert(f.key.as_str());
+        let reuse = match (first.then(|| ix.entries.get(&f.key)).flatten(), f.stat) {
+            (Some(x), Some((size, mtime))) if x.path == f.rel && x.size == size && x.mtime_ns == mtime => {
                 if mtime < old_scanned {
-                    Some(x)
+                    true
                 } else {
                     // racy: the file may have changed within the mtime's resolution after the old scan
                     stale = true;
+                    let p = root.join(&f.rel);
                     let bytes = fs::read(&p).map_err(|err| Error::io(&p, "read", err))?;
-                    (fnv(&bytes) == x.hash).then_some(x)
+                    fnv(&bytes) == x.hash
                 }
             }
-            _ => None,
+            _ => false,
         };
-        let entry = match reuse {
-            Some(x) => Some(x),
-            None => {
-                stale = true;
-                read_entry(root, e, &rel)?
+        if reuse {
+            continue;
+        }
+        stale = true;
+        match read_entry(root, e, &f.rel)? {
+            // a second file of a key goes through `insert`, which keeps the one at the template's path
+            Some(entry) if !first => insert(&mut ix, e, f.key.clone(), entry),
+            Some(entry) => {
+                ix.put(e, f.key.clone(), entry);
             }
-        };
-        if let Some(entry) = entry {
-            insert(&mut ix, e, key, entry);
+            None if first => {
+                ix.take(e, &f.key);
+                seen.remove(f.key.as_str());
+            }
+            None => {}
         }
     }
-    // an entry of the old index that no file holds any more
-    stale |= old.is_some_and(|o| !o.entries.is_empty()) || !ix.duplicates.is_empty();
+    // the entries that no file holds any more
+    if ix.entries.len() != seen.len() {
+        stale = true;
+        let gone: Vec<String> = ix.entries.keys().filter(|k| !seen.contains(k.as_str())).cloned().collect();
+        for k in gone {
+            ix.take(e, &k);
+        }
+    }
     Ok((ix, stale))
 }
 
 fn index_path(root: &Path, e: &Entity) -> PathBuf {
-    root.join(STATE_DIR).join("index").join(format!("{}.json", e.name))
+    root.join(STATE_DIR).join("index").join(format!("{}.idx", e.name))
 }
 
-fn to_disk(ix: &EntityIndex) -> Json {
-    let entries: serde_json::Map<String, Json> = ix
-        .entries
-        .iter()
-        .map(|(k, x)| {
-            let front = match &x.front {
-                Ok(f) => json!({ "ok": value::fields_to_json(f) }),
-                Err(m) => json!({ "err": [m.line, m.col, m.rule] }),
-            };
-            (k.clone(), json!([x.path, x.size, x.mtime_ns.to_string(), x.hash.to_string(), front]))
+/// The first bytes of an index file and the version of its layout.
+const MAGIC: &[u8; 8] = b"FMIX\0\0\0\x01";
+
+/// The index file: a flat binary layout, written and read in one pass (JSON took 180 ms to write and 145 ms to
+/// read for 100,000 records). Integers are little-endian; a string is its length (u32) and its UTF-8 bytes.
+struct Out(Vec<u8>);
+
+impl Out {
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn u32(&mut self, v: usize) {
+        self.0.extend_from_slice(&u32::try_from(v).unwrap_or(u32::MAX).to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u128(&mut self, v: u128) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn str(&mut self, v: &str) {
+        self.u32(v.len());
+        self.0.extend_from_slice(v.as_bytes());
+    }
+    fn value(&mut self, v: &Value) {
+        match v {
+            Value::Str(x) => {
+                self.u8(0);
+                self.str(x);
+            }
+            Value::Int(x) => {
+                self.u8(1);
+                self.0.extend_from_slice(&x.to_le_bytes());
+            }
+            Value::Real(x) => {
+                self.u8(2);
+                self.u64(x.to_bits());
+            }
+            Value::Bool(x) => {
+                self.u8(3);
+                self.u8(u8::from(*x));
+            }
+            Value::List(x) => {
+                self.u8(4);
+                self.u32(x.len());
+                for v in x {
+                    self.value(v);
+                }
+            }
+        }
+    }
+}
+
+/// Reads what `Out` wrote; `None` for anything else (a damaged or foreign file is read again from the records).
+struct In<'a>(&'a [u8]);
+
+impl<'a> In<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Some(a)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Option<usize> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?) as usize)
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn u128(&mut self) -> Option<u128> {
+        Some(u128::from_le_bytes(self.take(16)?.try_into().ok()?))
+    }
+    fn str(&mut self) -> Option<&'a str> {
+        let n = self.u32()?;
+        std::str::from_utf8(self.take(n)?).ok()
+    }
+    fn value(&mut self) -> Option<Value> {
+        Some(match self.u8()? {
+            0 => Value::Str(self.str()?.to_string()),
+            1 => Value::Int(i64::from_le_bytes(self.take(8)?.try_into().ok()?)),
+            2 => Value::Real(f64::from_bits(self.u64()?)),
+            3 => Value::Bool(self.u8()? != 0),
+            4 => {
+                let n = self.u32()?;
+                let mut v = Vec::with_capacity(n.min(self.0.len()));
+                for _ in 0..n {
+                    v.push(self.value()?);
+                }
+                Value::List(v)
+            }
+            _ => return None,
         })
-        .collect();
-    json!({
-        "schema": ix.schema_hash.to_string(),
-        "scanned_ns": ix.scanned_ns.to_string(),
-        "entries": entries,
-        "duplicates": ix.duplicates,
-        "symlinks": ix.symlinks,
-    })
+    }
+}
+
+fn to_disk(e: &Entity, ix: &EntityIndex) -> Vec<u8> {
+    let mut o = Out(Vec::with_capacity(ix.entries.len() * 96));
+    o.0.extend_from_slice(MAGIC);
+    o.u64(ix.schema_hash);
+    o.u128(ix.scanned_ns);
+    o.u32(ix.entries.len());
+    for (k, x) in &ix.entries {
+        o.str(k);
+        o.str(&x.path);
+        o.u64(x.size);
+        o.u128(x.mtime_ns);
+        o.u64(x.hash);
+        match &x.front {
+            Ok(f) => {
+                o.u8(0);
+                o.u32(f.len());
+                for (name, v) in f {
+                    // a field is written as its place in the entity, which the schema hash pins
+                    o.u32(e.fields.iter().position(|x| x.name == *name).unwrap_or(usize::MAX));
+                    o.value(v);
+                }
+            }
+            Err(m) => {
+                o.u8(1);
+                o.u32(m.line);
+                o.u32(m.col);
+                o.str(m.rule);
+            }
+        }
+    }
+    o.u32(ix.duplicates.len());
+    for (k, p) in &ix.duplicates {
+        o.str(k);
+        o.str(p);
+    }
+    o.u32(ix.symlinks.len());
+    for p in &ix.symlinks {
+        o.str(p);
+    }
+    o.0
 }
 
 /// Rules are `&'static str`; an index read from disk can only name the rules this engine has.
@@ -307,49 +442,45 @@ fn known_rule(s: &str) -> &'static str {
     RULES.iter().find(|r| **r == s).copied().unwrap_or("unknown")
 }
 
-fn from_disk(e: &Entity, j: &Json) -> Option<EntityIndex> {
-    let num = |v: &Json| v.as_str()?.parse::<u128>().ok();
-    let mut ix = EntityIndex {
-        schema_hash: j["schema"].as_str()?.parse().ok()?,
-        scanned_ns: num(&j["scanned_ns"])?,
-        ..Default::default()
-    };
-    for (k, x) in j["entries"].as_object()? {
-        let front = if let Some(m) = x[4].get("err") {
-            Err(Malformed {
-                line: m[0].as_u64()? as usize,
-                col: m[1].as_u64()? as usize,
-                rule: known_rule(m[2].as_str()?),
-            })
-        } else {
-            let mut f = Fields::new();
-            for (name, v) in x[4].get("ok")?.as_object()? {
-                f.insert(name.clone(), value::from_json(e.field(name)?, v).ok()?);
-            }
-            Ok(f)
-        };
-        let entry = Entry {
-            path: x[0].as_str()?.to_string(),
-            size: x[1].as_u64()?,
-            mtime_ns: num(&x[2])?,
-            hash: x[3].as_str()?.parse().ok()?,
-            front,
-        };
-        ix.put(e, k.clone(), entry);
+fn from_disk(e: &Entity, bytes: &[u8]) -> Option<EntityIndex> {
+    let mut i = In(bytes);
+    if i.take(MAGIC.len())? != MAGIC {
+        return None;
     }
-    let pairs = |v: &Json| -> Option<Vec<(String, String)>> {
-        v.as_array()?.iter().map(|p| Some((p[0].as_str()?.to_string(), p[1].as_str()?.to_string()))).collect()
-    };
-    ix.duplicates = pairs(&j["duplicates"])?;
-    ix.symlinks = j["symlinks"].as_array()?.iter().map(|s| s.as_str().map(String::from)).collect::<Option<_>>()?;
-    Some(ix)
+    let mut ix = EntityIndex { schema_hash: i.u64()?, scanned_ns: i.u128()?, ..Default::default() };
+    if ix.schema_hash != schema_hash(e) {
+        return None;
+    }
+    for _ in 0..i.u32()? {
+        let key = i.str()?.to_string();
+        let path = i.str()?.to_string();
+        let (size, mtime_ns, hash) = (i.u64()?, i.u128()?, i.u64()?);
+        let front = match i.u8()? {
+            0 => {
+                let mut f = Fields::new();
+                for _ in 0..i.u32()? {
+                    let name = &e.fields.get(i.u32()?)?.name;
+                    f.insert(name.clone(), i.value()?);
+                }
+                Ok(f)
+            }
+            1 => Err(Malformed { line: i.u32()?, col: i.u32()?, rule: known_rule(i.str()?) }),
+            _ => return None,
+        };
+        ix.put(e, key, Entry { path, size, mtime_ns, hash, front });
+    }
+    for _ in 0..i.u32()? {
+        ix.duplicates.push((i.str()?.to_string(), i.str()?.to_string()));
+    }
+    for _ in 0..i.u32()? {
+        ix.symlinks.push(i.str()?.to_string());
+    }
+    i.0.is_empty().then_some(ix)
 }
 
 /// The saved index of an entity, if there is one this engine can use.
 pub fn load(root: &Path, e: &Entity) -> Option<EntityIndex> {
-    let text = fs::read_to_string(index_path(root, e)).ok()?;
-    let j: Json = serde_json::from_str(&text).ok()?;
-    from_disk(e, &j).filter(|ix| ix.schema_hash == schema_hash(e))
+    from_disk(e, &fs::read(index_path(root, e)).ok()?)
 }
 
 /// Save the index. A store whose `.flowmark/` cannot be made (read-only) keeps no index; that is not an error for
@@ -361,24 +492,37 @@ pub fn save(root: &Path, e: &Entity, ix: &EntityIndex) -> Result<()> {
     // the index is derived, so a plain temp-and-rename without the write lock is enough: two writers each write
     // a whole, correct index, and the later rename wins
     let tmp = dir.join(format!(".{}.{}", e.name, std::process::id()));
-    fs::write(&tmp, to_disk(ix).to_string()).map_err(|err| Error::io(&tmp, "write", err))?;
-    fs::rename(&tmp, &p).map_err(|err| Error::io(&p, "rename", err))
+    fs::write(&tmp, to_disk(e, ix)).map_err(|err| Error::io(&tmp, "write", err))?;
+    fs::rename(&tmp, &p).map_err(|err| Error::io(&p, "rename", err))?;
+    // the JSON index of engines before the binary one
+    let _ = fs::remove_file(p.with_extension("json"));
+    Ok(())
 }
 
 /// What the change notifications have said since the cache last looked.
 #[derive(Debug, Default)]
 struct Dirty {
-    /// Events were lost, or the schema file changed: read everything again.
+    /// Events were lost: every entity checks its files again, by stat and the racy rule.
     all: bool,
+    /// How many times `all` was taken: an entity read before the latest one checks its files again.
+    epoch: u64,
     paths: HashSet<PathBuf>,
     /// The cookies of `Cache::sync` whose notification has come.
     cookies: HashSet<PathBuf>,
 }
 
+/// One entity's index in the cache, and the `Dirty::epoch` it was read at. Each entity has its own lock, so
+/// reading one entity's files waits for no other entity.
+#[derive(Debug, Default)]
+struct Slot {
+    epoch: u64,
+    ix: Option<EntityIndex>,
+}
+
 /// The in-memory index of a long-lived process, kept current by the OS's change notifications.
 #[derive(Debug, Default)]
 pub struct Cache {
-    entities: Mutex<HashMap<String, EntityIndex>>,
+    entities: Mutex<HashMap<String, Arc<Mutex<Slot>>>>,
     dirty: Mutex<Dirty>,
     /// Signalled by every notification, for a caller that waits for one.
     noted: Condvar,
@@ -431,53 +575,58 @@ impl Cache {
         Ok(())
     }
 
-    /// Run `f` on the current index of `e`, without copying it.
+    /// Run `f` on the current index of `e`, without copying it: the cached one with the notified paths read
+    /// again, after a loss of events the cached one checked by stat, and at first the saved one checked by stat.
     pub fn with<T>(&self, root: &Path, e: &Entity, f: impl FnOnce(&EntityIndex) -> T) -> Result<T> {
-        let ents = self.refreshed(root, e)?;
-        let ix = ents.get(&e.name).unwrap_or_else(|| unreachable!("refreshed holds the entity"));
-        Ok(f(ix))
-    }
-
-    /// The current index of `e`: the cached one with the notified paths read again, or a full scan.
-    pub fn get(&self, root: &Path, e: &Entity) -> Result<EntityIndex> {
-        self.with(root, e, EntityIndex::clone)
-    }
-
-    fn refreshed(&self, root: &Path, e: &Entity) -> Result<std::sync::MutexGuard<'_, HashMap<String, EntityIndex>>> {
+        let slot = self.entities.lock().unwrap_or_else(|p| p.into_inner()).entry(e.name.clone()).or_default().clone();
+        let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
+        // the entity's notified paths are taken under its lock: a later caller finds them applied, not in flight
         let folder = root.join(e.file.folder());
-        let (all, paths) = {
+        let (epoch, paths) = {
             let mut d = self.dirty.lock().unwrap_or_else(|p| p.into_inner());
+            if d.all {
+                d.all = false;
+                d.epoch += 1;
+                d.paths.clear();
+            }
             let mine: Vec<PathBuf> = d.paths.iter().filter(|p| p.starts_with(&folder)).cloned().collect();
             for p in &mine {
                 d.paths.remove(p);
             }
-            let all = d.all;
-            if all {
-                d.all = false;
-                d.paths.clear();
-                self.entities.lock().unwrap_or_else(|p| p.into_inner()).clear();
-            }
-            (all, mine)
+            (d.epoch, mine)
         };
-        let mut ents = self.entities.lock().unwrap_or_else(|p| p.into_inner());
-        let cached = ents.remove(&e.name).filter(|ix| !all && ix.schema_hash == schema_hash(e));
-        let ix = match cached {
-            Some(mut ix) => {
+        let ix = match slot.ix.take().filter(|ix| ix.schema_hash == schema_hash(e)) {
+            Some(mut ix) if slot.epoch == epoch => {
                 if update_paths(root, e, &mut ix, &paths)? {
                     ix
                 } else {
                     refresh(root, e, Some(ix))?.0
                 }
             }
-            None => refresh(root, e, load(root, e))?.0,
+            Some(ix) => refresh(root, e, Some(ix))?.0,
+            None => {
+                // a full read: saved, so that the next process that starts (a server, or a CLI) reads it
+                // instead of every record
+                let (ix, stale) = refresh(root, e, load(root, e))?;
+                if stale {
+                    let _ = save(root, e, &ix);
+                }
+                ix
+            }
         };
-        ents.insert(e.name.clone(), ix);
-        Ok(ents)
+        slot.epoch = epoch;
+        Ok(f(slot.ix.insert(ix)))
+    }
+
+    /// The current index of `e` (`with`), copied.
+    pub fn get(&self, root: &Path, e: &Entity) -> Result<EntityIndex> {
+        self.with(root, e, EntityIndex::clone)
     }
 }
 
-/// Read again the files a notification named. `false` when a named path is a folder, or names no record and no
-/// file: a moved or removed folder, which a full scan of the entity settles.
+/// Read again the files a notification named. `false` when a full scan of the entity must settle it: a named path
+/// is a folder, or names no record and no file (a moved or removed folder), or names a key that two files hold or
+/// would hold (which file is the record then depends on the order of the walk).
 fn update_paths(root: &Path, e: &Entity, ix: &mut EntityIndex, paths: &[PathBuf]) -> Result<bool> {
     for p in paths {
         let Ok(rel) = p.strip_prefix(root) else { continue };
@@ -492,26 +641,34 @@ fn update_paths(root: &Path, e: &Entity, ix: &mut EntityIndex, paths: &[PathBuf]
             }
             continue;
         };
+        if ix.duplicates.iter().any(|(k, _)| k == key) {
+            return Ok(false);
+        }
         match read_entry(root, e, &rel)? {
             Some(entry) => {
-                ix.duplicates.retain(|(_, d)| *d != rel);
-                insert(ix, e, key.to_string(), entry);
+                if ix.entries.get(key).is_some_and(|x| x.path != rel) {
+                    return Ok(false);
+                }
+                ix.put(e, key.to_string(), entry);
             }
             None => {
                 if ix.entries.get(key).is_some_and(|x| x.path == rel) {
                     ix.take(e, key);
                 }
-                ix.duplicates.retain(|(_, d)| *d != rel);
             }
         }
     }
     Ok(true)
 }
 
+/// What a watch calls when the store is gone: its `index.md` is no longer a file (the store was removed or moved).
+type Gone = Arc<std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>>;
+
 /// A subscription to the OS's change notifications for a store (§10). Dropping it ends the subscription.
 pub struct Watch {
     _watcher: notify::RecommendedWatcher,
     pub cache: Arc<Cache>,
+    gone: Gone,
 }
 
 impl Watch {
@@ -520,11 +677,20 @@ impl Watch {
         use notify::Watcher;
         let cache = Arc::new(Cache::default());
         let c = Arc::clone(&cache);
+        let gone: Gone = Arc::default();
+        let g = Arc::clone(&gone);
         let state = root.join(STATE_DIR);
         let cookies = state.join(COOKIES);
+        let (top, schema) = (root.to_path_buf(), root.join("index.md"));
         let mut watcher = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| match ev {
             Ok(ev) => {
                 let rescan = ev.need_rescan();
+                if (rescan || ev.paths.iter().any(|p| *p == top || *p == schema))
+                    && !schema.is_file()
+                    && let Some(f) = g.get()
+                {
+                    f();
+                }
                 let (mine, paths): (Vec<PathBuf>, Vec<PathBuf>) = ev
                     .paths
                     .into_iter()
@@ -541,7 +707,12 @@ impl Watch {
         watcher
             .watch(root, notify::RecursiveMode::Recursive)
             .map_err(|e| Error::io(root, "watch", std::io::Error::other(e.to_string())))?;
-        Ok(Watch { _watcher: watcher, cache })
+        Ok(Watch { _watcher: watcher, cache, gone })
+    }
+
+    /// Call `f` when a notification shows the store gone. Set once; a later call is ignored.
+    pub fn on_gone(&self, f: impl Fn() + Send + Sync + 'static) {
+        let _ = self.gone.set(Box::new(f));
     }
 }
 

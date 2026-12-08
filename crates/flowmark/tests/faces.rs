@@ -243,11 +243,67 @@ fn the_cli_is_answered_by_the_server() {
     let (out, code) = cli(&root, &["get", "task", "T1"]);
     assert_eq!((code, out["key"].as_str()), (0, Some("T1")));
 
-    // no server: the socket it left answers nothing, and the CLI runs the operation itself
+    // no server: the socket it left answers nothing; with auto-start off the CLI runs the operation itself
     drop(b);
     assert!(flowmark::serve::request(&root, "schema", &json!({})).is_none());
+    let out = Command::new(BIN)
+        .arg("--store")
+        .arg(&root)
+        .args(["get", "task", "T4"])
+        .env("FLOWMARK_NO_AUTOSERVE", "1")
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("T4"));
+    assert!(flowmark::serve::request(&root, "schema", &json!({})).is_none(), "no server was started");
+    // otherwise the CLI starts a server and asks it; the server ends when the store is gone (the temp dir's drop)
     let (out, code) = cli(&root, &["get", "task", "T4"]);
     assert_eq!((code, out["key"].as_str()), (0, Some("T4")));
+    assert!(flowmark::serve::request(&root, "schema", &json!({})).is_some(), "the server the CLI started");
+}
+
+/// `serve --auto`, as the CLI starts it: one line, then it serves until the store is gone or a CLI of another
+/// version asks. Its end is awaited by `wait`, the OS's event of a child's end.
+#[cfg(unix)]
+#[test]
+fn a_started_server_ends_with_its_store_or_for_another_version() {
+    let auto = |root: &Path| {
+        let mut child = Command::new(BIN)
+            .arg("--store")
+            .arg(root)
+            .args(["serve", "--auto"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        (child, line)
+    };
+    let (dir, _st) = common::store();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let (mut a, line) = auto(&root);
+    assert!(line.contains("serving"), "{line}");
+    // a second one finds the store served and ends
+    let (mut b, line) = auto(&root);
+    assert!(line.contains("served"), "{line}");
+    assert!(b.wait().unwrap().success());
+    // the store removed: the watch reports it, and the server ends and takes its socket with it
+    let sock = flowmark::serve::socket_path(&root).unwrap();
+    drop(dir);
+    assert!(a.wait().unwrap().success());
+    assert!(!sock.exists());
+
+    // a request of another engine version: refused, and the server ends
+    let (dir, _st) = common::store();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let (mut a, line) = auto(&root);
+    assert!(line.contains("serving"), "{line}");
+    let mut s = std::os::unix::net::UnixStream::connect(flowmark::serve::socket_path(&root).unwrap()).unwrap();
+    let req = json!({ "flowmark": "0.0.0-other", "root": root.to_string_lossy(), "op": "schema", "args": {} });
+    writeln!(s, "{req}").unwrap();
+    let mut line = String::new();
+    BufReader::new(&s).read_line(&mut line).unwrap();
+    assert!(line.contains("refused"), "{line}");
+    assert!(a.wait().unwrap().success());
 }
 
 /// A server answers only a request for its own store and engine.
