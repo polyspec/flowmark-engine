@@ -30,6 +30,11 @@ pub const OPERATIONS: &[Operation] = &[
         ],
     ),
     (
+        "count",
+        "How many records `list` pages through with this `where` (the same as list's).",
+        &[("entity", "string", true), ("where", "object", false)],
+    ),
+    (
         "insert",
         "Create a record; returns its key. `key` is required for a user key and refused for a timekey.",
         &[("entity", "string", true), ("key", "string", false), ("fields", "object", true)],
@@ -264,6 +269,19 @@ pub fn call(store: &Store, op: &str, args: &Json) -> Result<Json> {
                 }).collect::<Vec<_>>(),
                 "has_more": page.has_more,
             }))
+        }
+        "count" => {
+            let entity = s(args, "entity")?;
+            let e = store.schema.entity(entity).ok_or_else(|| Error::Invalid {
+                key: String::new(),
+                field: entity.into(),
+                rule: "unknown_entity",
+            })?;
+            let filter = match obj(args, "where", false)? {
+                Some(m) => read_where(e, m)?,
+                None => Vec::new(),
+            };
+            Ok(json!({ "count": store.count(entity, &filter)? }))
         }
         "insert" => {
             let entity = s(args, "entity")?;

@@ -659,12 +659,33 @@ impl Store {
         Ok(())
     }
 
-    /// A page of records (§8): filter and order on frontmatter fields, `has_more` from one record more.
-    pub fn list(&self, entity: &str, q: &Query) -> Result<Page> {
+    /// How many records `list` would page through with this filter (§8): the records whose file does not read
+    /// count too, as they keep their place in a list. Without a filter, a key-ordered template is counted by its
+    /// file names, and a watched store by its index in memory.
+    pub fn count(&self, entity: &str, filter: &[(String, Pred)]) -> Result<usize> {
         self.not_migrating()?;
         self.caught_up()?;
         let e = self.entity(entity)?;
-        for (name, pred) in &q.filter {
+        Self::check_filter(e, filter)?;
+        if filter.is_empty() && self.cache.is_none() && Self::key_ordered(e) {
+            let mut skip = 0;
+            let mut out = Vec::new();
+            Self::visit(&self.root.join(e.file.folder()), &mut skip, usize::MAX, false, &|_| true, &mut out)?;
+            return Ok(out.len());
+        }
+        let ix = self.index(e)?;
+        Ok(ix
+            .entries
+            .values()
+            .filter(|x| {
+                filter.is_empty() || x.front.as_ref().is_ok_and(|f| filter.iter().all(|(n, p)| matches(f.get(n), p)))
+            })
+            .count())
+    }
+
+    /// A filter's fields are frontmatter fields, each with a predicate its type takes.
+    fn check_filter(e: &Entity, filter: &[(String, Pred)]) -> Result<()> {
+        for (name, pred) in filter {
             let f =
                 e.field(name).filter(|f| f.place == Place::Front).ok_or_else(|| invalid("", name, "filter_field"))?;
             let ordered =
@@ -675,6 +696,15 @@ impl Store {
                 _ => {}
             }
         }
+        Ok(())
+    }
+
+    /// A page of records (§8): filter and order on frontmatter fields, `has_more` from one record more.
+    pub fn list(&self, entity: &str, q: &Query) -> Result<Page> {
+        self.not_migrating()?;
+        self.caught_up()?;
+        let e = self.entity(entity)?;
+        Self::check_filter(e, &q.filter)?;
         // the key's own field orders by the key, in either direction
         let by_key = match &q.order {
             None => Some(false),

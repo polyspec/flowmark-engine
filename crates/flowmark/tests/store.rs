@@ -253,6 +253,11 @@ fn list_filters_orders_and_pages() {
     assert_eq!((keys(&page.items), page.has_more), (vec!["C", "B"], true));
     let page = st.list("task", &q(vec![("tags", Pred::Contains(s("y")))], Some(("id", true)), 0, 10)).unwrap();
     assert_eq!(keys(&page.items), ["D", "C"]);
+    // count: what list pages through, with or without a filter
+    assert_eq!(st.count("task", &[]).unwrap(), 4);
+    assert_eq!(st.count("task", &[("tags".into(), Pred::Contains(s("x")))]).unwrap(), 2);
+    assert_eq!(st.count("task", &[("points".into(), Pred::Missing)]).unwrap(), 1);
+    assert!(st.count("task", &[("title".into(), Pred::Missing)]).is_err());
     // refused queries
     assert!(st.list("task", &q(vec![("title", Pred::Missing)], None, 0, 1)).is_err(), "a placed field is not indexed");
     assert!(st.list("task", &q(vec![("points", Pred::Contains(Value::Int(1)))], None, 0, 1)).is_err());
@@ -262,6 +267,7 @@ fn list_filters_orders_and_pages() {
     let page = st.list("task", &q(vec![], None, 0, 10)).unwrap();
     assert_eq!(keys(&page.items), ["A", "B", "C", "D"]);
     assert!(matches!(page.items[1].record, Err(Error::Malformed { .. })));
+    assert_eq!(st.count("task", &[]).unwrap(), 4, "it counts, as it keeps its place");
 }
 
 #[test]
@@ -284,6 +290,7 @@ fn key_order_walk_matches_the_index() {
         }
     }
     assert_eq!(walked, made);
+    assert_eq!(st.count("note", &[]).unwrap(), 25, "counted by file names");
     let ix = st.index(st.schema.entity("note").unwrap()).unwrap();
     assert_eq!(ix.entries.keys().cloned().collect::<Vec<_>>(), made);
     // the key's own field orders by the key in either direction; descending walks the folders backwards

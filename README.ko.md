@@ -14,7 +14,7 @@ git이 이력을 지키고, 엔진이 모든 쓰기를 스키마로 검사한다
 ## 사용
 
 실행 파일 하나가 CLI와 MCP 서버(`flowmark mcp`) 두 얼굴을 갖고, 둘 다 JSON을 주고받는다. 동작은 `schema`, `get`,
-`list`, `insert`, `update`, `delete`, `next`, `check`, `migrate`다.
+`list`, `count`, `insert`, `update`, `delete`, `next`, `check`, `migrate`다.
 
 CLI는 매번 혼자 실행한다. 유일 값을 검사하거나 마지막 rank를 잡는 쓰기는 엔티티 전체를 stat한다(APFS, `insert`:
 레코드 1만 개 약 40ms, 10만 개 약 0.3초). MCP 서버는 OS 변경 알림으로 색인을 메모리에 최신으로 두므로 stat을

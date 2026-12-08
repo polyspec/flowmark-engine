@@ -94,7 +94,12 @@ fn timekeys_come_after_the_last() {
     assert!(k.starts_with("20261207-153012.000000-") && k.as_str() > old, "{k}");
     // a name that is not a timekey is not followed
     assert!(new_timekey(at, Some("20991231-235959.999999-ZZZZ")).unwrap().starts_with("20261207-153012.345678-"));
-    for bad in ["20261207-153012.34567-k3f9", "20261207-153012.345678-K3F9", "20261207-153012.345678k3f9a", "20261207-153012.34567a-k3f9"] {
+    for bad in [
+        "20261207-153012.34567-k3f9",
+        "20261207-153012.345678-K3F9",
+        "20261207-153012.345678k3f9a",
+        "20261207-153012.34567a-k3f9",
+    ] {
         assert!(!is_timekey(bad), "{bad}");
     }
 }

@@ -20,7 +20,7 @@ markdown 파일을 저장소로 쓰는 레코드 엔진. 순수 Rust이고 SQL �
 - 개정 3 (2026-12-07): 상태 전이(§4.5)와, CLI와 MCP로 노출하는 동작(§8.1)을 더했다.
 - 개정 4 (2026-12-07): 이전 결정(Go flowmark, kit, fsm, DB 관례)에서 온 판정을 문제에서 다시 따졌다. 결과는 §18이다.
 - 개정 5 (2026-12-07): keyvault(같은 사용자의 Rust 프로젝트) 세션과 공통 공학 원칙에 합의했다(§19).
-- 개정 10 (2026-12-09): 비공개 실제 데이터 사본을 `examples/`에서 `private/`로 옮기고, `examples/`에 공개 예제로 게시판을 둔다(§19 I). `list`가 키 필드 이름으로 키 순서의 방향을 고른다(§8). timekey가 마이크로초를 담고, 엔진이 한 저장소에서 만드는 timekey는 만든 순서대로 정렬된다(§5).
+- 개정 10 (2026-12-09): 비공개 실제 데이터 사본을 `examples/`에서 `private/`로 옮기고, `examples/`에 공개 예제로 게시판을 둔다(§19 I). `list`가 키 필드 이름으로 키 순서의 방향을 고르고, `count`가 생겼다(§8). timekey가 마이크로초를 담고, 엔진이 한 저장소에서 만드는 timekey는 만든 순서대로 정렬된다(§5).
 - 개정 9 (2026-12-08): CLI가 서버에 묻는 경로(`flowmark serve`, 소켓)를 뺐다. 서버 없는 CLI의 비용이 실제 저장소 크기에서 작고, §1이 서버 프로토콜을 하지 않기로 했기 때문이다(§10.1).
 - 개정 8 (2026-12-08): 서버 없는 CLI를 빠르게 했다. 색인 파일을 이진 형식으로 바꾸고, 저장된 색인을 제자리에서 고치며, stat을 여러 스레드로 나눠 한다(§10).
 - 개정 7 (2026-12-08): 새 레코드를 대상이 있으면 실패하는 rename으로 만들고(§9), 감시 중인 저장소가 동작마다 쿠키로 알림을 따라잡은 뒤 찾기용 표에서 한 번에 검사하게 했다(§10). CLI가 떠 있는 서버에 묻게 했다(개정 9에서 뺐다).
@@ -334,6 +334,7 @@ let rec  = store.get("item", &key)?;                              // -> Record {
 let out  = store.update("item", &key, patch, expected)?;           // -> Changed | Unchanged
 store.delete("item", &key, expected)?;
 let page = store.list("item", Query { filter, order, offset, limit })?;  // -> Page { records, has_more }
+let n    = store.count("item", &filter)?;                           // -> usize
 let problems = store.check()?;
 store.migrate()?;
 ```
@@ -345,7 +346,8 @@ store.migrate()?;
   - `filter`: frontmatter 필드마다 술어 하나(값 중 하나, 목록이 포함함, 값 없음, 순서 있는 타입의 범위)를 두고 AND로 묶는다. 한 필드 안의 OR는 "값 중 하나"가 맡는다.
   - `order`: 키(기본), `rank`, 다른 frontmatter 필드 중 하나와 방향. 키는 키 필드의 이름(예: `id`)으로 고른다. 필터가 없으면 키 순서는 양쪽 방향 모두 폴더와 파일 이름만 읽는다(§10).
   - 섹션(긴 본문)은 색인에 없어서 필터와 정렬에 쓰지 않는다. 본문 검색은 이 엔진의 일이 아니다(§1).
-  - `has_more`는 한 레코드를 더 읽어 정한다. 전체 개수는 세지 않는다.
+  - `has_more`는 한 레코드를 더 읽어 정한다. `list`는 전체 개수를 세지 않는다. 쪽 번호처럼 개수가 필요한 호출자는 `count`를 따로 부른다.
+- **`count`**: `list`가 같은 `filter`로 훑을 레코드 수다. 읽지 못하는 파일도 목록에서 자리를 지키므로 센다. 필터가 없으면 키 순서 템플릿은 파일 이름만 세고, 감시 중인 저장소는 메모리의 색인으로 센다.
   - 깨진 파일도 키는 파일 이름으로 알 수 있으므로, 그 자리에 오류 항목으로 나온다. 그래서 페이지 위치가 흔들리지 않는다.
 - **`insert`**: 기본값을 채우고, 검사하고, 파일 하나를 만든다.
 - **`update`**: 주어진 필드만 바꾼다. 파일이 파싱되지 않으면 거부한다. 읽지 못한 내용을 덮어쓰면 잃기 때문이다(K6).
@@ -384,7 +386,7 @@ store.migrate()?;
 | 동작 | CLI | MCP 도구 |
 |---|---|---|
 | 스키마와 상태도 읽기 | `flowmark schema` | `schema` |
-| 읽기 | `flowmark get <엔티티> <키>`, `flowmark list <엔티티> [--where …] [--order …] [--offset n] [--limit n]` | `get`, `list` |
+| 읽기 | `flowmark get <엔티티> <키>`, `flowmark list <엔티티> [--where …] [--order …] [--offset n] [--limit n]`, `flowmark count <엔티티> [--where …]` | `get`, `list`, `count` |
 | 쓰기 | `flowmark insert`, `update`, `delete` (필드, patch, `expected`는 JSON으로) | `insert`, `update`, `delete` |
 | 상태 | `flowmark next <엔티티> <키>`: 갈 수 있는 상태와 각 상태가 요구하는 필드. 상태 변경 자체는 `update`다. | `next` |
 | 검사, 이전 | `flowmark check`, `flowmark migrate [--plan]` | `check`, `migrate` |

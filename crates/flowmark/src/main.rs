@@ -14,6 +14,7 @@ const USAGE: &str = "usage: flowmark [--store <dir>] <operation> …
   schema
   get <entity> <key>
   list <entity> [--where <json>] [--order <field>] [--desc] [--offset <n>] [--limit <n>]
+  count <entity> [--where <json>]
   insert <entity> <fields-json> [--key <key>]
   update <entity> <key> <patch-json> [--expected <json>]
   delete <entity> <key> [--expected <json>]
@@ -36,7 +37,7 @@ fn cli_args(op: &str, pos: &[String], flags: &Map<String, Json>) -> Result<Json,
     let positional: &[&str] = match op {
         "schema" | "check" | "migrate" => &[],
         "get" | "next" | "delete" => &["entity", "key"],
-        "list" => &["entity"],
+        "list" | "count" => &["entity"],
         "insert" => &["entity", "fields"],
         "update" => &["entity", "key", "patch"],
         _ => return Err(usage(op, "unknown_operation")),
