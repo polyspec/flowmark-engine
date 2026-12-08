@@ -54,6 +54,8 @@ fn run(root: PathBuf, addr: &str, seed: usize) -> Result<(), Box<dyn std::error:
         std::fs::write(&index, board::SCHEMA)?;
     }
     let root = std::fs::canonicalize(&root)?;
+    // the watch starts first, so it takes in the seed's changes while they are made, not on the first request
+    let watch = Watch::start(&root).map_err(|e| e.to_json().to_string())?;
     let st = Store::open(&root).map_err(|e| e.to_json().to_string())?;
     if seed > 0 {
         let t = std::time::Instant::now();
@@ -61,7 +63,6 @@ fn run(root: PathBuf, addr: &str, seed: usize) -> Result<(), Box<dyn std::error:
         eprintln!("board: wrote Post {from} to Post {} in {:.1?}", from + seed - 1, t.elapsed());
     }
     drop(st);
-    let watch = Watch::start(&root).map_err(|e| e.to_json().to_string())?;
     let server = Server::http(addr).map_err(|e| e.to_string())?;
     eprintln!("board: {} on http://{addr}/", root.display());
     for mut req in server.incoming_requests() {
