@@ -84,7 +84,8 @@ impl Sidecar {
                     let rel: Vec<String> = paths
                         .iter()
                         .filter_map(|p| p.strip_prefix(&base).ok())
-                        .map(|p| p.to_string_lossy().into_owned())
+                        // relative with `/` on every platform, as the protocol names paths
+                        .map(|p| p.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"))
                         .collect();
                     if rel.is_empty() && !lost {
                         return;

@@ -20,6 +20,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    # a bound for a test that hangs, so that it fails in minutes rather than at GitHub's six hours; the engine
+    # itself waits only for events
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       # rustup reads rust-toolchain.toml and installs the pinned toolchain on first use
@@ -43,8 +46,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - working-directory: tests/mermaid
-        run: npm install --no-save --no-package-lock mermaid@11.12.0 jsdom@26
+      # --prefix: the root's package.json would otherwise take the modules, out of the script's reach
+      - run: npm install --prefix tests/mermaid --no-save --no-package-lock mermaid@11.12.0 jsdom@26
       - name: parse
         shell: bash
         run: |

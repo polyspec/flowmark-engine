@@ -560,8 +560,16 @@ pub struct Cache {
     cookie: AtomicU64,
 }
 
-/// The folder of the cookies of `Cache::sync`.
-const COOKIES: &str = "cookies";
+/// The name prefix of the cookies of `Cache::sync`. A cookie is a file in the root itself: the root is the
+/// watched folder, so its notification never depends on a watch added later. (Linux's inotify watches a new folder
+/// only once its creation is notified; a cookie written into a folder just made could come before that and never
+/// be notified.) Watchman places its cookies the same way. A name that starts with a dot is no record (§3).
+const COOKIE: &str = ".flowmark-cookie-";
+
+/// `p` is a cookie of `Cache::sync` in `root`.
+fn is_cookie(root: &Path, p: &Path) -> bool {
+    p.parent() == Some(root) && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(COOKIE))
+}
 
 /// `a` and `b` name the same entry: equal, or equal but for ASCII case where the file system folds case.
 fn same_name(a: &str, b: &str, fold: bool) -> bool {
@@ -628,10 +636,8 @@ impl Cache {
     /// has arrived (the cookie of watchman). A loss of events, which a full read settles, also ends the wait. There
     /// is no time limit: the cookie's notification is the event, and an error of the stream is reported as a loss.
     pub fn sync(&self, root: &Path) -> Result<()> {
-        let dir = root.join(STATE_DIR).join(COOKIES);
-        fs::create_dir_all(&dir).map_err(|err| Error::io(&dir, "create_dir", err))?;
         let n = self.cookie.fetch_add(1, Ordering::Relaxed);
-        let p = dir.join(format!("{}-{n}", std::process::id()));
+        let p = root.join(format!("{COOKIE}{}-{n}", std::process::id()));
         let d = self.dirty.lock().unwrap_or_else(|p| p.into_inner());
         fs::write(&p, b"").map_err(|err| Error::io(&p, "write", err))?;
         let mut d = self.noted.wait_while(d, |d| !d.all && !d.cookies.contains(&p)).unwrap_or_else(|p| p.into_inner());
@@ -827,18 +833,15 @@ impl Watch {
         fs::create_dir_all(&state).map_err(|err| Error::io(&state, "create_dir", err))?;
         let cache = Arc::new(Cache::new(root));
         let c = Arc::clone(&cache);
-        let cookies = state.join(COOKIES);
+        let at = root.to_path_buf();
         let mut watcher = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| match ev {
             Ok(ev) => {
                 use notify::EventKind::Modify;
                 use notify::event::ModifyKind::{Any, Data, Metadata};
                 let rescan = ev.need_rescan();
                 let settle = !matches!(ev.kind, Modify(Any | Data(_) | Metadata(_)));
-                let (mine, paths): (Vec<PathBuf>, Vec<PathBuf>) = ev
-                    .paths
-                    .into_iter()
-                    .filter(|p| !p.starts_with(&state) || p.starts_with(&cookies))
-                    .partition(|p| p.starts_with(&cookies));
+                let (mine, paths): (Vec<PathBuf>, Vec<PathBuf>) =
+                    ev.paths.into_iter().filter(|p| !p.starts_with(&state)).partition(|p| is_cookie(&at, p));
                 let told = (rescan || !paths.is_empty()).then(|| paths.clone());
                 if rescan || !paths.is_empty() || !mine.is_empty() {
                     let notes = paths.into_iter().map(|path| Note { path, settle }).collect();
