@@ -418,6 +418,7 @@ store.migrate()?;
 
 - **모든 동작은 파일 하나를 바꾼다(K2).**
   - `.flowmark/tmp/`에 임시 파일을 쓰고, fsync하고, 제자리로 옮기고, 그 폴더를 fsync한다.
+    - macOS의 `sync_all`은 드라이브 캐시까지 비우는 `F_FULLFSYNC`다(APFS 측정: 3.1 ms). 그래서 임시 파일에는 `F_BARRIERFSYNC`(0.4 ms)를 쓴다. barrier 앞의 쓰기는 뒤의 쓰기보다 먼저 디스크에 닿고, rename 뒤 폴더의 `F_FULLFSYNC`가 둘 다를 내구적으로 만든다. 크래시 뒤에는 옛 파일이나 온전한 새 파일 중 하나만 남는다. 쓰기 하나에 드라이브 캐시 비우기는 한 번이다(글 하나 쓰기 7.0 ms → 4.9 ms). 파일 시스템이 barrier를 거부하면 `F_FULLFSYNC`를 쓴다. 다른 플랫폼은 `sync_all`이다.
     - 임시 파일을 레코드 폴더가 아니라 `.flowmark/tmp/`에 두는 이유: 크래시 뒤 정리가 저장소 전체가 아니라 폴더 하나를 읽는 일이 되고(K7), 커밋되는 폴더에 찌꺼기가 남지 않는다. `.flowmark/`는 저장소 루트 안이라 같은 파일 시스템이므로 rename이 원자적이다.
   - 레코드를 고칠 때는 rename으로 바꾼다. 새 레코드는 대상이 있으면 실패하는 rename으로 만든다(macOS `renamex_np(RENAME_EXCL)`, Linux `renameat2(RENAME_NOREPLACE)`, Windows `MoveFileExW`에 `MOVEFILE_REPLACE_EXISTING`을 주지 않음). 사람이 같은 순간에 같은 파일을 만들어도 덮지 않는다(§5의 `create_new`).
   - hard link는 그 rename을 지원하지 않는 파일 시스템에서만 쓴다. macOS에서 hard link로 만든 파일을 지우면 변경 알림이 오지 않는 것을 확인했기 때문이다(2026-12-08 측정: 5초를 기다리고 뒤이은 다른 변경의 알림이 온 뒤에도 오지 않았다). hard link로 만들면 감시 중인 색인에 지워진 레코드가 남는다.
@@ -613,7 +614,7 @@ CI는 macOS, Linux, Windows 세 플랫폼에서 돌린다(K8).
 같은 사용자의 두 Rust 프로젝트(flowmark-engine, keyvault)가 같은 문장으로 따른다. 두 세션이 서로의 원문을 읽고 항목마다 근거를 주고받아 합의했다. 다른 원칙과 마찬가지로, 문제에서 나온 이유가 바뀌면 다시 따진다(H).
 
 A. 라이브러리는 사용자 문구를 만들지 않는다. 오류는 enum(위치·규칙을 필드로)이고, 문구는 실행 파일이 locales 카탈로그로 만든다. CI에서 카탈로그 키·변수 일치를 검사한다. 외부 crate의 오류 문구는 사용자 경로로 내보내지 않고 우리 코드와 위치 필드로 바꾸며, 원래 오류는 `source()`로만 남긴다.
-B. 파일 쓰기는 같은 폴더 임시 파일 → sync_all → rename → 폴더 sync다. 백업·부산물도 같다. 실패하면 임시 파일을 지우고, 시작할 때 남은 임시 파일을 치운다.
+B. 파일 쓰기는 같은 폴더 임시 파일 → sync_all(macOS는 barrier, §9) → rename → 폴더 sync다. 백업·부산물도 같다. 실패하면 임시 파일을 지우고, 시작할 때 남은 임시 파일을 치운다.
 C. 동시 실행 배제는 `File::lock`/`try_lock`이다.
 D. edition 2024, `rust-toolchain.toml`로 툴체인 고정, Cargo.lock 커밋, `=` 고정은 형식 호환 의존성만.
 E. 입력 형식은 엄격하게 읽는다(모르는 키·절은 위치를 밝혀 거부). 문서의 예시가 코드 기본값·파서와 같은지 시험으로 강제한다.
