@@ -597,6 +597,20 @@ impl Cache {
         let folder = root.join(e.file.folder());
         let (epoch, paths) = {
             let mut d = self.dirty.lock().unwrap_or_else(|p| p.into_inner());
+            // a folder above the entity's folder (below the root) moved or went: every entity under it is read
+            // again, as after a loss of events
+            let above: Vec<PathBuf> = d
+                .paths
+                .iter()
+                .filter(|p| folder.starts_with(p) && **p != folder && p.as_path() != root)
+                .cloned()
+                .collect();
+            if !above.is_empty() {
+                d.all = true;
+                for p in &above {
+                    d.paths.remove(p);
+                }
+            }
             if d.all {
                 d.all = false;
                 d.epoch += 1;
@@ -637,35 +651,90 @@ impl Cache {
     }
 }
 
-/// Read again the files a notification named. `false` when a full scan of the entity must settle it: a named path
-/// is a folder, or names no record and no file (a moved or removed folder), or names a key that two files hold or
-/// would hold (which file is the record then depends on the order of the walk).
+/// Read again the files a notification named. A named folder, or a named path that is gone and may have been one
+/// (a moved or removed folder), is settled by walking it: its records are read and the entries under it that no
+/// file holds any more are taken, so a write that makes a folder or a delete that removes one costs that folder,
+/// not the entity. `false` when a full scan of the entity must settle it: a key that two files hold (which file is
+/// the record then depends on the order of the walk), or a symbolic link under a named folder (the scan reports it).
 fn update_paths(root: &Path, e: &Entity, ix: &mut EntityIndex, paths: &[PathBuf]) -> Result<bool> {
     for p in paths {
         let Ok(rel) = p.strip_prefix(root) else { continue };
         let rel = rel.to_string_lossy().replace('\\', "/");
         let name = rel.rsplit('/').next().unwrap_or("");
-        if name.starts_with('.') || rel.split('/').any(|s| s.starts_with('.')) {
+        if rel.split('/').any(|s| s.starts_with('.')) {
             continue;
         }
-        let Some(key) = name.strip_suffix(".md").filter(|_| name != "index.md") else {
-            if p.is_dir() || !p.exists() {
+        let settled = match name.strip_suffix(".md").filter(|_| name != "index.md") {
+            Some(key) => put_file(root, e, ix, key, &rel)?,
+            None if p.is_dir() || !p.exists() => update_folder(root, e, ix, &rel)?,
+            // a file that is not a record
+            None => true,
+        };
+        if !settled {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Read the record file `rel` of `key` again, or take its entry when the file is gone. `false` when two files
+/// hold the key: another path of it is in the index and its file is still there.
+fn put_file(root: &Path, e: &Entity, ix: &mut EntityIndex, key: &str, rel: &str) -> Result<bool> {
+    if ix.duplicates.iter().any(|(k, _)| k == key) {
+        return Ok(false);
+    }
+    match read_entry(root, e, rel)? {
+        Some(entry) => {
+            // the key's other file, unless it has moved here (its old path is gone)
+            if ix.entries.get(key).is_some_and(|x| x.path != rel && root.join(&x.path).exists()) {
                 return Ok(false);
             }
-            continue;
-        };
+            ix.put(e, key.to_string(), entry);
+        }
+        None => {
+            if ix.entries.get(key).is_some_and(|x| x.path == rel) {
+                ix.take(e, key);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Settle the folder `rel` (gone or there) by walking it: its records are read, and the entries under it that no
+/// file of it holds are taken.
+fn update_folder(root: &Path, e: &Entity, ix: &mut EntityIndex, rel: &str) -> Result<bool> {
+    let w = fsio::walk(root, rel)?;
+    if !w.symlinks.is_empty() {
+        return Ok(false);
+    }
+    let under = format!("{rel}/");
+    let found: HashSet<&str> = w.records.iter().map(|(_, k)| k.as_str()).collect();
+    if found.len() != w.records.len() {
+        return Ok(false);
+    }
+    let gone: Vec<String> = ix
+        .entries
+        .iter()
+        .filter(|(k, x)| x.path.starts_with(&under) && !found.contains(k.as_str()))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in gone {
+        ix.take(e, &k);
+    }
+    let read = fsio::par_map(&w.records, |(r, _)| read_entry(root, e, r));
+    for ((r, key), entry) in w.records.iter().zip(read) {
         if ix.duplicates.iter().any(|(k, _)| k == key) {
             return Ok(false);
         }
-        match read_entry(root, e, &rel)? {
+        match entry? {
             Some(entry) => {
-                if ix.entries.get(key).is_some_and(|x| x.path != rel) {
+                if ix.entries.get(key).is_some_and(|x| x.path != *r && root.join(&x.path).exists()) {
                     return Ok(false);
                 }
-                ix.put(e, key.to_string(), entry);
+                ix.put(e, key.clone(), entry);
             }
             None => {
-                if ix.entries.get(key).is_some_and(|x| x.path == rel) {
+                if ix.entries.get(key).is_some_and(|x| x.path == *r) {
                     ix.take(e, key);
                 }
             }

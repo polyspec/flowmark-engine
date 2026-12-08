@@ -42,6 +42,10 @@ enum Op {
     /// By hand, in `tasks/` or in `tasks/sub/`: the second makes a key that two files hold.
     HandWrite(bool, u8, String),
     HandRemove(bool, u8),
+    /// By hand: `tasks/sub` moved to `tasks/moved` or back, its files with it.
+    HandMoveFolder,
+    /// By hand: `tasks/sub` removed with its files.
+    HandRemoveFolder,
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -54,6 +58,8 @@ fn op() -> impl Strategy<Value = Op> {
         (0u8..6, "---\nstate: open\n---\n\n# [a-z]{1,8}\n").prop_map(|(k, t)| Op::HandWrite(true, k, t)),
         (0u8..6).prop_map(|k| Op::HandRemove(false, k)),
         (0u8..6).prop_map(|k| Op::HandRemove(true, k)),
+        Just(Op::HandMoveFolder),
+        Just(Op::HandRemoveFolder),
     ]
 }
 
@@ -88,6 +94,15 @@ fn apply(st: &Store, root: &std::path::Path, o: Op) {
         Op::HandRemove(sub, k) => {
             let dir = root.join(if sub { "tasks/sub" } else { "tasks" });
             let _ = fs::remove_file(dir.join(format!("{}.md", key(k))));
+            Ok(())
+        }
+        Op::HandMoveFolder => {
+            let (a, b) = (root.join("tasks/sub"), root.join("tasks/moved"));
+            let _ = if a.exists() && !b.exists() { fs::rename(&a, &b) } else { fs::rename(&b, &a) };
+            Ok(())
+        }
+        Op::HandRemoveFolder => {
+            let _ = fs::remove_dir_all(root.join("tasks/sub"));
             Ok(())
         }
     };

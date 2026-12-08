@@ -742,9 +742,13 @@ fn move_post(st: &Store, key: &str, body: &str) -> Response {
 
 fn delete_post(st: &Store, key: &str, body: &str) -> Response {
     let (_, expected) = change(&form(body), &POST_FIELDS);
-    let board = st.get("post", key).map(|r| text(&r.fields, "board").to_string());
+    // the board the post was in is the one the delete expected: the delete succeeds only if it still is
+    let board = match expected.get("board") {
+        Some(Some(Value::Str(b))) => format!("/boards/{b}"),
+        _ => "/".into(),
+    };
     match st.delete("post", key, &expected) {
-        Ok(()) => redirect(board.map_or("/".into(), |b| format!("/boards/{b}"))),
+        Ok(()) => redirect(board),
         Err(e) if refused(&e) => show_post(st, key, Some(explain(&e))),
         Err(e) => failure(&e),
     }
