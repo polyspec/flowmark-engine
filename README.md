@@ -107,5 +107,8 @@ Verification is CI's: `.github/workflows/ci.yml` builds, lints and tests on Linu
 reference schema rules and that every schema parses in mermaid.
 
 - A change goes to `main` by a pull request; the pull request runs CI, and the merge to `main` does not.
-- A release is a tag `vX.Y.Z` equal to the workspace version in `Cargo.toml`. The tag runs CI, and when every job
-  passes it releases: the `flowmark` and `flowmark-sidecar` binaries of each platform on a GitHub release.
+- CI also times the board on 50,000 posts on each platform (`board-bench`), in each run's summary.
+- Releases are patch releases from 0.0.1 on, one after another. A release is a tag `vX.Y.Z` equal to the workspace
+  version in `Cargo.toml`, with its section in `CHANGELOG.md`. The tag runs CI, and when every job passes it
+  releases: the `flowmark` and `flowmark-sidecar` binaries of each platform on a GitHub release, its notes the
+  changelog section and the timings.

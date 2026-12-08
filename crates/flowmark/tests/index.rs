@@ -335,3 +335,28 @@ fn a_folder_spelt_in_another_case_is_followed() {
     fs::remove_file(root.join("Tasks/T1.md")).unwrap();
     assert_eq!(ws.count("task", &[]).unwrap(), 1);
 }
+
+/// Reading changes nothing: the engine's own reads of records and folders (Linux's inotify reports every open)
+/// reach no listener as a change, while an edit by hand does.
+#[test]
+fn reads_are_no_change() {
+    use std::sync::{Arc, Mutex};
+    let (dir, st) = store();
+    st.insert("task", Some("T1"), task("one")).unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let heard: Arc<Mutex<Vec<std::path::PathBuf>>> = Arc::default();
+    let h = Arc::clone(&heard);
+    let watch = Watch::start_with(&root, Some(Box::new(move |paths, _| h.lock().unwrap().extend(paths)))).unwrap();
+    let ws = Store::open_watched(&root, watch.cache.clone()).unwrap();
+    for _ in 0..3 {
+        ws.get("task", "T1").unwrap();
+        ws.list("task", &flowmark::Query { limit: 10, ..Default::default() }).unwrap();
+        ws.check().unwrap();
+    }
+    watch.cache.sync(&root).unwrap();
+    assert_eq!(*heard.lock().unwrap(), Vec::<std::path::PathBuf>::new(), "reads were heard as changes");
+    let p = root.join("tasks/T1.md");
+    fs::write(&p, read(&root, "tasks/T1.md").replace("# one", "# one, by hand")).unwrap();
+    watch.cache.sync(&root).unwrap();
+    assert!(heard.lock().unwrap().contains(&p), "the edit was not heard");
+}

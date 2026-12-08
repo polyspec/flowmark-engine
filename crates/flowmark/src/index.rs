@@ -836,9 +836,17 @@ impl Watch {
         let at = root.to_path_buf();
         let mut watcher = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| match ev {
             Ok(ev) => {
-                use notify::EventKind::Modify;
+                use notify::EventKind::{Access, Modify};
+                use notify::event::AccessKind::Close;
+                use notify::event::AccessMode::Write;
                 use notify::event::ModifyKind::{Any, Data, Metadata};
                 let rescan = ev.need_rescan();
+                // an open or a read changes nothing (Linux's inotify reports them, the engine's own reads among
+                // them, which would otherwise read folders again on every request); a file closed after writing
+                // is a change
+                if matches!(ev.kind, Access(_)) && !matches!(ev.kind, Access(Close(Write))) && !rescan {
+                    return;
+                }
                 let settle = !matches!(ev.kind, Modify(Any | Data(_) | Metadata(_)));
                 let (mine, paths): (Vec<PathBuf>, Vec<PathBuf>) =
                     ev.paths.into_iter().filter(|p| !p.starts_with(&state)).partition(|p| is_cookie(&at, p));

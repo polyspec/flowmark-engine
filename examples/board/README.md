@@ -93,3 +93,9 @@ watches the folder, and an edit form opened before is refused as a conflict.
 
 The pages are in [src/lib.rs](src/lib.rs), and [tests/board.rs](tests/board.rs) calls them directly, a case for what
 each feature accepts and one for what it refuses; [src/main.rs](src/main.rs) is the HTTP server.
+
+## Timings
+
+`board-bench <empty folder> [posts]` writes a store of posts by hand (50,000 by default) and times each kind of
+request through `board::handle`, as the server answers it. CI runs it on Linux, macOS and Windows; the tables are
+in each run's summary and in each release's notes.
