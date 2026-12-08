@@ -12,7 +12,8 @@ The first release.
   `migrate`, through the library, the CLI (JSON output), the MCP server and the sidecar.
 - Timekeys to the microsecond, made in order within a store.
 - A watched store follows the OS's change notifications: a file made, edited or deleted by hand counts at the next
-  request; a notified folder is refreshed alone; sync's cookie lives in the root, so Linux's inotify cannot miss it.
+  request; a notified folder is refreshed alone; an open or a read is no change (Linux's inotify reports them);
+  sync's cookie lives in the root, so Linux's inotify cannot miss it.
 - Durable writes: a temp file, a flush (a barrier on Apple systems), a rename, the folder's flush.
 - `examples/board`: a bulletin board that uses every engine feature, and `board-bench`, its timings, which CI runs
   on Linux, macOS and Windows.
