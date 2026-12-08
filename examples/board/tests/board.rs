@@ -301,7 +301,10 @@ fn deletes_ask_first() {
 fn check_reports_the_store() {
     let (dir, st) = store();
     seed(&st, 3).unwrap();
-    assert!(get(&st, "/check").html.contains("<p>No problems.</p>"));
+    let html = get(&st, "/check").html;
+    assert!(html.contains("<p>No problems.</p>"), "{html}");
+    // the git comparison is said in words, never as a code
+    assert!(html.contains("the store is not in a git work tree") && !html.contains("not_git"), "{html}");
     std::fs::write(dir.path().join("boards/broken.md"), "---\nnope\n---\n").unwrap();
     let html = get(&st, "/check").html;
     assert!(html.contains("<td>malformed</td><td>boards/broken.md</td>"), "{html}");

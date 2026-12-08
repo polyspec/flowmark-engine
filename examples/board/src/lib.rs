@@ -18,6 +18,7 @@
 
 use std::collections::BTreeMap;
 
+use flowmark::check::Head;
 use flowmark::key::rank_between;
 use flowmark::{Error, Fields, Patch, Pred, Query, Store, Value};
 
@@ -772,8 +773,21 @@ fn check(st: &Store) -> Response {
         Ok(r) => r,
         Err(e) => return failure(&e),
     };
-    let mut h =
-        format!("<h1>Check</h1>\n<p>{} records read; compared with git HEAD: {}.</p>\n", r.records, esc(r.head.code()));
+    let head = match r.head {
+        Head::Compared => {
+            "each post's state was compared with its state at git HEAD: every change follows the state diagram"
+        }
+        Head::NotGit => "skipped: the store is not in a git work tree, so there is no earlier state to compare with",
+        Head::NoHead => "skipped: the git work tree has no commit yet",
+        Head::NoMachine => "skipped: the schema has no state diagram",
+    };
+    let mut h = format!(
+        "<h1>Check</h1>\n<p>The engine read every file of the store, {} records, and checked each against \
+         the schema in <code>index.md</code>: that it parses and is in standard form, its key and the folder it is in, \
+         required, typed and unique fields, references to existing records, links, and the width of each \
+         folder. Files changed by hand are checked the same way.</p>\n<p>State changes since the last commit: {head}.</p>\n",
+        r.records
+    );
     if r.problems.is_empty() {
         h += "<p>No problems.</p>\n";
     } else {
