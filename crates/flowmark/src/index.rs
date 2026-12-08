@@ -230,9 +230,21 @@ pub fn refresh(root: &Path, e: &Entity, old: Option<EntityIndex>) -> Result<(Ent
     symlinks.sort();
     stale |= ix.symlinks != symlinks;
     ix.symlinks = symlinks;
+    // the files the stat does not settle are read first, on several threads; the loop below applies them in the
+    // walk's order, as it would read them
+    let unsettled = |f: &fsio::Found| match (ix.entries.get(&f.key), f.stat) {
+        (Some(x), Some((size, mtime))) => {
+            !(x.path == f.rel && x.size == size && x.mtime_ns == mtime && mtime < old_scanned)
+        }
+        _ => true,
+    };
+    let todo: Vec<usize> = (0..found.len()).filter(|&i| unsettled(&found[i])).collect();
+    let mut read: HashMap<usize, Result<Option<Entry>>> =
+        todo.iter().copied().zip(fsio::par_map(&todo, |&i| read_entry(root, e, &found[i].rel))).collect();
     let mut seen: HashSet<&str> = HashSet::with_capacity(found.len());
-    for f in &found {
+    for (i, f) in found.iter().enumerate() {
         let first = seen.insert(f.key.as_str());
+        let mut entry = read.remove(&i);
         let reuse = match (first.then(|| ix.entries.get(&f.key)).flatten(), f.stat) {
             (Some(x), Some((size, mtime))) if x.path == f.rel && x.size == size && x.mtime_ns == mtime => {
                 if mtime < old_scanned {
@@ -240,9 +252,10 @@ pub fn refresh(root: &Path, e: &Entity, old: Option<EntityIndex>) -> Result<(Ent
                 } else {
                     // racy: the file may have changed within the mtime's resolution after the old scan
                     stale = true;
-                    let p = root.join(&f.rel);
-                    let bytes = fs::read(&p).map_err(|err| Error::io(&p, "read", err))?;
-                    fnv(&bytes) == x.hash
+                    let e2 = entry.take().unwrap_or_else(|| read_entry(root, e, &f.rel))?;
+                    let same = e2.as_ref().is_some_and(|n| n.hash == x.hash);
+                    entry = Some(Ok(e2));
+                    same
                 }
             }
             _ => false,
@@ -251,7 +264,7 @@ pub fn refresh(root: &Path, e: &Entity, old: Option<EntityIndex>) -> Result<(Ent
             continue;
         }
         stale = true;
-        match read_entry(root, e, &f.rel)? {
+        match entry.unwrap_or_else(|| read_entry(root, e, &f.rel))? {
             // a second file of a key goes through `insert`, which keeps the one at the template's path
             Some(entry) if !first => insert(&mut ix, e, f.key.clone(), entry),
             Some(entry) => {

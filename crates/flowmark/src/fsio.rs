@@ -283,6 +283,22 @@ pub fn stat_of(m: &fs::Metadata) -> Option<(u64, u128)> {
     Some((m.len(), mtime))
 }
 
+/// `f` of each item, on several threads when there are many: reading and parsing files is one system call and
+/// some work per file, which the file system and the cores do in parallel. The results keep the items' order.
+pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    if threads == 1 || items.len() < 256 {
+        return items.iter().map(&f).collect();
+    }
+    let chunk = items.len().div_ceil(threads);
+    let f = &f;
+    std::thread::scope(|sc| {
+        let parts: Vec<_> =
+            items.chunks(chunk).map(|c| sc.spawn(move || c.iter().map(f).collect::<Vec<R>>())).collect();
+        parts.into_iter().flat_map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).collect()
+    })
+}
+
 /// `walk`, with each record file's stat. The stats run on several threads: a stat is one system call per file,
 /// which the file system answers in parallel (measured on APFS: 100,000 files in 80 ms on 4 threads, 160 ms on
 /// one, the same as one bulk read of the folder's attributes).

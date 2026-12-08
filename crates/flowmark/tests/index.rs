@@ -194,3 +194,40 @@ fn the_watch_follows_notifications() {
     watch.cache.lost_events();
     assert_eq!(ws.index(&e).unwrap().entries.len(), 1);
 }
+
+/// A file made, edited or deleted by hand counts at once: a store opened after it (one per request, as the servers
+/// open it) catches up at its first read and lists and counts it, without waiting for anything but the
+/// notifications. A store value sees its own writes.
+#[test]
+fn a_hand_change_counts_at_the_next_store() {
+    use flowmark::{Pred, Query};
+    let (dir, st) = store();
+    st.insert("task", Some("T1"), task("one")).unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let watch = Watch::start(&root).unwrap();
+    let open = || Store::open_watched(&root, watch.cache.clone()).unwrap();
+    let done = || vec![("state".to_string(), Pred::In(vec![s("done")]))];
+    let keys = |st: &Store| -> Vec<String> {
+        st.list("task", &Query { limit: 10, ..Default::default() }).unwrap().items.into_iter().map(|i| i.key).collect()
+    };
+    let first = open();
+    assert_eq!(first.count("task", &[]).unwrap(), 1);
+    // made by hand
+    fs::write(root.join("tasks/T2.md"), "---\nstate: done\nrank: s\n---\n\n# by hand\n\n## Evidence\n\nyes\n").unwrap();
+    let st = open();
+    assert_eq!((st.count("task", &[]).unwrap(), st.count("task", &done()).unwrap()), (2, 1));
+    assert_eq!(keys(&st), ["T1", "T2"]);
+    // edited by hand: its state is counted as it is now
+    let p = root.join("tasks/T2.md");
+    fs::write(&p, read(&root, "tasks/T2.md").replace("state: done", "state: open")).unwrap();
+    assert_eq!(open().count("task", &done()).unwrap(), 0);
+    // deleted by hand
+    fs::remove_file(&p).unwrap();
+    let st = open();
+    assert_eq!(st.count("task", &[]).unwrap(), 1);
+    assert_eq!(keys(&st), ["T1"]);
+    // a store value that has read sees its own write
+    st.insert("task", Some("T3"), task("three")).unwrap();
+    assert_eq!(st.count("task", &[]).unwrap(), 2);
+    assert_eq!(keys(&st), ["T1", "T3"]);
+}

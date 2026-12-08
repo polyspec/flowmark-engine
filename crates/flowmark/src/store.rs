@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -28,6 +29,8 @@ pub struct Store {
     /// check of one write sees one moment. Engine writers wait for the lock; a hand edit after that moment is as
     /// late for the write as one after its last check.
     held: Mutex<Option<HashMap<String, EntityIndex>>>,
+    /// A watched store has caught up since its last write: its reads see at least that moment (§10).
+    synced: AtomicBool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -123,7 +126,14 @@ impl Store {
             rule: e.rule.code(),
             subject: e.subject,
         })?;
-        Ok(Store { root, schema, schema_text: text, cache: None, held: Mutex::new(None) })
+        Ok(Store {
+            root,
+            schema,
+            schema_text: text,
+            cache: None,
+            held: Mutex::new(None),
+            synced: AtomicBool::new(false),
+        })
     }
 
     /// Open the store with the in-memory index of a watch (§10).
@@ -169,27 +179,45 @@ impl Store {
         self.not_migrating()?;
         fsio::clean_tmp(&self.root)?;
         // a watched store's checks look up its cache: first every change before the lock reaches it, once per write
-        self.caught_up()?;
+        if let Some(c) = self.cache.as_deref() {
+            c.sync(&self.root)?;
+        }
         let hold = |v| *self.held.lock().unwrap_or_else(|p| p.into_inner()) = v;
         hold(Some(HashMap::new()));
         let out = f();
         hold(None);
+        // the next read catches up again, so that it sees this write
+        self.synced.store(false, AtomicOrdering::SeqCst);
         out
     }
 
     /// Bring a watched store's cache up to now (`Cache::sync`), so that a read sees every change made before it,
-    /// by hand too: an agent that edits a file and then lists sees its edit. Nothing for a store without a watch,
-    /// whose reads stat the files.
+    /// by hand too: an agent that edits a file and then lists sees its edit. A store value catches up at its first
+    /// read and again after each of its writes, so its reads see every change made before its first one, and only
+    /// that first read waits for a notification; a long-lived caller opens a store for each request, as the MCP server does. Nothing for
+    /// a store without a watch, whose reads stat the files.
     pub(crate) fn caught_up(&self) -> Result<()> {
         match self.cache.as_deref() {
-            Some(c) => c.sync(&self.root),
-            None => Ok(()),
+            Some(c) if !self.synced.load(AtomicOrdering::SeqCst) => {
+                c.sync(&self.root)?;
+                self.synced.store(true, AtomicOrdering::SeqCst);
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
 
     /// The index for a read, as of the last `caught_up`: a watched store answers from its notification-fed cache.
     pub fn index(&self, e: &Entity) -> Result<EntityIndex> {
         index::current(&self.root, e, self.cache.as_deref())
+    }
+
+    /// Run `f` on the index for a read without copying it: a watched store lends its cache.
+    fn with_index<T>(&self, e: &Entity, f: impl FnOnce(&EntityIndex) -> T) -> Result<T> {
+        match self.cache.as_deref() {
+            Some(c) => c.with(&self.root, e, f),
+            None => Ok(f(&index::current(&self.root, e, None)?)),
+        }
     }
 
     /// Run a write's check on the index as it is now, under the lock. A watched store looks up its cache, which
@@ -673,14 +701,15 @@ impl Store {
             Self::visit(&self.root.join(e.file.folder()), &mut skip, usize::MAX, false, &|_| true, &mut out)?;
             return Ok(out.len());
         }
-        let ix = self.index(e)?;
-        Ok(ix
-            .entries
-            .values()
-            .filter(|x| {
-                filter.is_empty() || x.front.as_ref().is_ok_and(|f| filter.iter().all(|(n, p)| matches(f.get(n), p)))
-            })
-            .count())
+        self.with_index(e, |ix| {
+            ix.entries
+                .values()
+                .filter(|x| {
+                    filter.is_empty()
+                        || x.front.as_ref().is_ok_and(|f| filter.iter().all(|(n, p)| matches(f.get(n), p)))
+                })
+                .count()
+        })
     }
 
     /// A filter's fields are frontmatter fields, each with a predicate its type takes.
@@ -724,31 +753,38 @@ impl Store {
         {
             self.walk_keys(e, q.offset, want, desc)?
         } else {
-            let ix = self.index(e)?;
-            let mut rows: Vec<(&String, Option<&Fields>)> = ix
-                .entries
-                .iter()
-                .map(|(k, x)| (k, x.front.as_ref().ok()))
-                .filter(|(_, f)| q.filter.iter().all(|(name, p)| f.is_some_and(|f| matches(f.get(name), p))))
-                .collect();
-            if by_key == Some(true) {
-                rows.reverse();
-            } else if let (None, Some((name, desc))) = (by_key, &q.order) {
-                rows.sort_by(|(ka, a), (kb, b)| {
-                    let va = a.and_then(|f| f.get(name));
-                    let vb = b.and_then(|f| f.get(name));
-                    let o = match (va, vb) {
-                        (Some(x), Some(y)) if *desc => cmp_value(y, x),
-                        (Some(x), Some(y)) => cmp_value(x, y),
-                        // no value goes last in both directions
-                        (Some(_), None) => Ordering::Less,
-                        (None, Some(_)) => Ordering::Greater,
-                        (None, None) => Ordering::Equal,
-                    };
-                    o.then_with(|| ka.cmp(kb))
-                });
-            }
-            rows.into_iter().skip(q.offset).take(want).map(|(k, _)| k.clone()).collect()
+            self.with_index(e, |ix| {
+                let rows = ix
+                    .entries
+                    .iter()
+                    .map(|(k, x)| (k, x.front.as_ref().ok()))
+                    .filter(|(_, f)| q.filter.iter().all(|(name, p)| f.is_some_and(|f| matches(f.get(name), p))));
+                let page = |rows: &mut dyn Iterator<Item = (&String, Option<&Fields>)>| -> Vec<String> {
+                    rows.skip(q.offset).take(want).map(|(k, _)| k.clone()).collect()
+                };
+                match (by_key, &q.order) {
+                    // the index is in key order: the page is read off it, from the end when descending
+                    (Some(true), _) => page(&mut rows.rev()),
+                    (None, Some((name, desc))) => {
+                        let mut rows: Vec<(&String, Option<&Fields>)> = rows.collect();
+                        rows.sort_by(|(ka, a), (kb, b)| {
+                            let va = a.and_then(|f| f.get(name));
+                            let vb = b.and_then(|f| f.get(name));
+                            let o = match (va, vb) {
+                                (Some(x), Some(y)) if *desc => cmp_value(y, x),
+                                (Some(x), Some(y)) => cmp_value(x, y),
+                                // no value goes last in both directions
+                                (Some(_), None) => Ordering::Less,
+                                (None, Some(_)) => Ordering::Greater,
+                                (None, None) => Ordering::Equal,
+                            };
+                            o.then_with(|| ka.cmp(kb))
+                        });
+                        page(&mut rows.into_iter())
+                    }
+                    _ => page(&mut rows.into_iter()),
+                }
+            })?
         };
         let has_more = keys.len() > q.limit;
         let items = keys.into_iter().take(q.limit).map(|k| Item { record: self.read_fields(e, &k), key: k }).collect();
