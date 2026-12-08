@@ -715,12 +715,12 @@ impl Store {
             return Ok(out.len());
         }
         self.with_index(e, |ix| {
+            if filter.is_empty() {
+                return ix.entries.len();
+            }
             ix.entries
                 .values()
-                .filter(|x| {
-                    filter.is_empty()
-                        || x.front.as_ref().is_ok_and(|f| filter.iter().all(|(n, p)| matches(f.get(n), p)))
-                })
+                .filter(|x| x.front.as_ref().is_ok_and(|f| filter.iter().all(|(n, p)| matches(f.get(n), p))))
                 .count()
         })
     }

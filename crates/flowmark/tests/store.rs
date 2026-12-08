@@ -415,3 +415,65 @@ fn a_read_only_store_reads() {
     );
     assert!(matches!(st.insert("task", Some("T2"), task("b")), Err(Error::Io { .. })));
 }
+
+/// A large index: count, count by a field and pages in key order, both ways and with a filter, at many offsets,
+/// equal what one pass over the entries gives.
+#[test]
+fn a_large_index_pages_and_counts_as_one_pass() {
+    use flowmark::{Query, record};
+    let (dir, st) = store();
+    let root = dir.path();
+    let task = st.schema.entity("task").unwrap().clone();
+    let n = 20_000;
+    for i in 0..n {
+        let mut f = flowmark::Fields::new();
+        f.insert("state".into(), s(["open", "active", "done"][i % 3]));
+        f.insert("rank".into(), s("m"));
+        f.insert("title".into(), Value::Str(format!("t{i}")));
+        if i % 3 == 2 {
+            f.insert("evidence".into(), s("yes"));
+        }
+        if i % 7 == 0 {
+            f.insert("points".into(), Value::Int((i % 5) as i64));
+        }
+        let key = format!("K{i:05}");
+        let p = root.join(task.file.path_of(&key).unwrap());
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, record::emit(&task, &f)).unwrap();
+    }
+    // a watched store: its calls read the index in memory, not 20,000 stats each
+    let root = fs::canonicalize(root).unwrap();
+    let watch = flowmark::index::Watch::start(&root).unwrap();
+    let st = Store::open_request(&root, watch.cache.clone()).unwrap();
+    st.count("task", &[]).unwrap();
+    let ix = st.index(&task).unwrap();
+    let open = |x: &flowmark::index::Entry| x.front.as_ref().is_ok_and(|f| f.get("state") == Some(&s("open")));
+    let all: Vec<&String> = ix.entries.keys().collect();
+    let opens: Vec<&String> = ix.entries.iter().filter(|(_, x)| open(x)).map(|(k, _)| k).collect();
+    let filter = || vec![("state".to_string(), Pred::In(vec![s("open")]))];
+    assert_eq!(st.count("task", &[]).unwrap(), n);
+    assert_eq!(st.count("task", &filter()).unwrap(), opens.len());
+    let by = st.count_by("task", &[], "points").unwrap();
+    assert_eq!(by.iter().map(|(_, c)| c).sum::<usize>(), n);
+    assert_eq!(by.last(), Some(&(None, n - n.div_ceil(7))));
+    let page = |f: Vec<(String, Pred)>, desc: bool, offset: usize| -> Vec<String> {
+        let q = Query { filter: f, order: Some(("id".into(), desc)), offset, limit: 20 };
+        st.list("task", &q).unwrap().items.into_iter().map(|i| i.key).collect()
+    };
+    let naive = |keys: &[&String], desc: bool, offset: usize| -> Vec<String> {
+        let it: Box<dyn Iterator<Item = &&String>> =
+            if desc { Box::new(keys.iter().rev()) } else { Box::new(keys.iter()) };
+        it.skip(offset).take(20).map(|k| (*k).clone()).collect()
+    };
+    for offset in [0, 1, 19, 2499, 2500, 2501, 4095, 4096, 5000, 6665, 6666, 6667, 9999, 10_000, 19_990, 19_999, 20_000]
+    {
+        for desc in [false, true] {
+            assert_eq!(
+                page(vec![("rank".into(), Pred::In(vec![s("m")]))], desc, offset),
+                naive(&all, desc, offset),
+                "all {desc} {offset}"
+            );
+            assert_eq!(page(filter(), desc, offset), naive(&opens, desc, offset), "open {desc} {offset}");
+        }
+    }
+}
