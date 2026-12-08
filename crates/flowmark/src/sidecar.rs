@@ -81,11 +81,7 @@ impl Sidecar {
                 let surfaces: Subscribers = Arc::default();
                 let (subs, o, base) = (Arc::clone(&surfaces), Arc::clone(out), dir.clone());
                 let listener = Box::new(move |paths: Vec<PathBuf>, lost: bool| {
-                    let rel: Vec<String> = paths
-                        .iter()
-                        .filter_map(|p| p.strip_prefix(&base).ok())
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .collect();
+                    let rel: Vec<String> = paths.iter().filter_map(|p| relative(p, &base)).collect();
                     if rel.is_empty() && !lost {
                         return;
                     }
@@ -174,4 +170,20 @@ pub fn run() -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// The path of `path` under `base` with `/` between its parts, or `None` when it is not under `base`. A watcher on
+/// Windows may report a path without the `\\?\` prefix that `canonicalize` gives `base`, so both are compared
+/// without it.
+fn relative(path: &Path, base: &Path) -> Option<String> {
+    fn plain(p: &Path) -> PathBuf {
+        let s = p.to_string_lossy();
+        PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
+    }
+    let rel = path
+        .strip_prefix(base)
+        .map(Path::to_path_buf)
+        .or_else(|_| plain(path).strip_prefix(plain(base)).map(Path::to_path_buf))
+        .ok()?;
+    Some(rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"))
 }
