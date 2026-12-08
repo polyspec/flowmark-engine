@@ -661,14 +661,10 @@ fn update_paths(root: &Path, e: &Entity, ix: &mut EntityIndex, paths: &[PathBuf]
     Ok(true)
 }
 
-/// What a watch calls when the store is gone: its `index.md` is no longer a file (the store was removed or moved).
-type Gone = Arc<std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>>;
-
 /// A subscription to the OS's change notifications for a store (§10). Dropping it ends the subscription.
 pub struct Watch {
     _watcher: notify::RecommendedWatcher,
     pub cache: Arc<Cache>,
-    gone: Gone,
 }
 
 impl Watch {
@@ -677,20 +673,11 @@ impl Watch {
         use notify::Watcher;
         let cache = Arc::new(Cache::default());
         let c = Arc::clone(&cache);
-        let gone: Gone = Arc::default();
-        let g = Arc::clone(&gone);
         let state = root.join(STATE_DIR);
         let cookies = state.join(COOKIES);
-        let (top, schema) = (root.to_path_buf(), root.join("index.md"));
         let mut watcher = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| match ev {
             Ok(ev) => {
                 let rescan = ev.need_rescan();
-                if (rescan || ev.paths.iter().any(|p| *p == top || *p == schema))
-                    && !schema.is_file()
-                    && let Some(f) = g.get()
-                {
-                    f();
-                }
                 let (mine, paths): (Vec<PathBuf>, Vec<PathBuf>) = ev
                     .paths
                     .into_iter()
@@ -707,12 +694,7 @@ impl Watch {
         watcher
             .watch(root, notify::RecursiveMode::Recursive)
             .map_err(|e| Error::io(root, "watch", std::io::Error::other(e.to_string())))?;
-        Ok(Watch { _watcher: watcher, cache, gone })
-    }
-
-    /// Call `f` when a notification shows the store gone. Set once; a later call is ignored.
-    pub fn on_gone(&self, f: impl Fn() + Send + Sync + 'static) {
-        let _ = self.gone.set(Box::new(f));
+        Ok(Watch { _watcher: watcher, cache })
     }
 }
 
