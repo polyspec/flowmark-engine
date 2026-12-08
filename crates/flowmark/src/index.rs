@@ -684,6 +684,10 @@ impl Watch {
         let c = Arc::clone(&cache);
         let state = root.join(STATE_DIR);
         let cookies = state.join(COOKIES);
+        // the cookie folder exists before the watch: inotify watches a new folder only after it has seen it created,
+        // so a cookie written at once into a folder created by `sync` could go unnoticed and `sync` wait forever
+        // (a read-only store makes no cookie, and has no folder to make)
+        let _ = fs::create_dir_all(&cookies);
         let mut watcher = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| match ev {
             Ok(ev) => {
                 let rescan = ev.need_rescan();
