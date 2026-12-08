@@ -431,15 +431,20 @@ impl Store {
                     }
                     Ok(k.to_string())
                 }
-                None => loop {
-                    let k = key::new_timekey(SystemTime::now())
-                        .map_err(|err| Error::io(&self.root, "random", std::io::Error::other(err.to_string())))?;
-                    let (_, p) = self.path_of(e, &k)?;
-                    // a taken key is drawn again: 30 random bits make a second draw rare (§5)
-                    if fsio::create_new(&self.root, &p, text.as_bytes())? {
-                        break Ok(k);
+                None => {
+                    // under the lock, so every key the engine makes in this store comes after the ones before it
+                    let mut after = self.last_timekey(e)?;
+                    loop {
+                        let k = key::new_timekey(SystemTime::now(), after.as_deref())
+                            .map_err(|err| Error::io(&self.root, "random", std::io::Error::other(err.to_string())))?;
+                        let (_, p) = self.path_of(e, &k)?;
+                        // a taken key is drawn again, after it (§5)
+                        if fsio::create_new(&self.root, &p, text.as_bytes())? {
+                            break Ok(k);
+                        }
+                        after = Some(k);
                     }
-                },
+                }
             }
         })
     }
@@ -573,62 +578,85 @@ impl Store {
         true
     }
 
+    /// The greatest timekey of an entity: from the end of its folders when its template is in key order, else from
+    /// its index. A file whose name is not a timekey is passed over.
+    fn last_timekey(&self, e: &Entity) -> Result<Option<String>> {
+        if Self::key_ordered(e) {
+            let mut skip = 0;
+            let mut out = Vec::new();
+            Self::visit(&self.root.join(e.file.folder()), &mut skip, 1, true, &key::is_timekey, &mut out)?;
+            return Ok(out.pop());
+        }
+        self.with_index_now(e, |ix| ix.entries.keys().rev().find(|k| key::is_timekey(k)).cloned())
+    }
+
     /// Keys in key order, or its reverse, from `offset`, `limit + 1` at most, reading only folder and file names
     /// (§10). A key-ordered template puts records only in its deepest folders, so a folder's files and its
     /// subfolders never interleave.
     fn walk_keys(&self, e: &Entity, offset: usize, want: usize, desc: bool) -> Result<Vec<String>> {
-        fn visit(dir: &Path, skip: &mut usize, want: usize, desc: bool, out: &mut Vec<String>) -> Result<()> {
-            let mut dirs = Vec::new();
-            let mut keys = Vec::new();
-            let entries = match fs::read_dir(dir) {
-                Ok(x) => x,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(Error::io(dir, "read_dir", e)),
-            };
-            for entry in entries {
-                let entry = entry.map_err(|e| Error::io(dir, "read_dir", e))?;
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') {
-                    continue;
-                }
-                let ty = entry.file_type().map_err(|e| Error::io(&entry.path(), "stat", e))?;
-                if ty.is_dir() {
-                    dirs.push(name);
-                } else if ty.is_file()
-                    && name != "index.md"
-                    && let Some(k) = name.strip_suffix(".md")
-                {
-                    keys.push(k.to_string());
-                }
-            }
-            keys.sort();
-            dirs.sort();
-            if desc {
-                keys.reverse();
-                dirs.reverse();
-            }
-            for k in keys {
-                if out.len() >= want {
-                    return Ok(());
-                }
-                if *skip > 0 {
-                    *skip -= 1;
-                } else {
-                    out.push(k);
-                }
-            }
-            for d in dirs {
-                if out.len() >= want {
-                    return Ok(());
-                }
-                visit(&dir.join(d), skip, want, desc, out)?;
-            }
-            Ok(())
-        }
         let mut out = Vec::new();
         let mut skip = offset;
-        visit(&self.root.join(e.file.folder()), &mut skip, want, desc, &mut out)?;
+        Self::visit(&self.root.join(e.file.folder()), &mut skip, want, desc, &|_| true, &mut out)?;
         Ok(out)
+    }
+
+    fn visit(
+        dir: &Path,
+        skip: &mut usize,
+        want: usize,
+        desc: bool,
+        accept: &dyn Fn(&str) -> bool,
+        out: &mut Vec<String>,
+    ) -> Result<()> {
+        let mut dirs = Vec::new();
+        let mut keys = Vec::new();
+        let entries = match fs::read_dir(dir) {
+            Ok(x) => x,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(Error::io(dir, "read_dir", e)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| Error::io(dir, "read_dir", e))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let ty = entry.file_type().map_err(|e| Error::io(&entry.path(), "stat", e))?;
+            if ty.is_dir() {
+                dirs.push(name);
+            } else if ty.is_file()
+                && name != "index.md"
+                && let Some(k) = name.strip_suffix(".md")
+            {
+                keys.push(k.to_string());
+            }
+        }
+        keys.sort();
+        dirs.sort();
+        if desc {
+            keys.reverse();
+            dirs.reverse();
+        }
+        for k in keys {
+            if out.len() >= want {
+                return Ok(());
+            }
+            if !accept(&k) {
+                continue;
+            }
+            if *skip > 0 {
+                *skip -= 1;
+            } else {
+                out.push(k);
+            }
+        }
+        for d in dirs {
+            if out.len() >= want {
+                return Ok(());
+            }
+            Self::visit(&dir.join(d), skip, want, desc, accept, out)?;
+        }
+        Ok(())
     }
 
     /// A page of records (§8): filter and order on frontmatter fields, `has_more` from one record more.

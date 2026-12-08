@@ -74,13 +74,55 @@ pub fn time_part(at: SystemTime) -> String {
     format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-/// A new timekey: the time of `at` and 30 random bits. Uniqueness is settled by creating the file (§5).
-pub fn new_timekey(at: SystemTime) -> Result<String, getrandom::Error> {
+/// Days since 1970-01-01 of a date (Howard Hinnant's days_from_civil).
+fn days(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The seconds since 1970 of a time part `YYYYMMDD-HHMMSS`.
+fn secs_of(t: &str) -> i64 {
+    let n = |a: usize, b: usize| t[a..b].parse::<i64>().unwrap_or(0);
+    days(n(0, 4), n(4, 6), n(6, 8)) * 86_400 + n(9, 11) * 3600 + n(11, 13) * 60 + n(13, 15)
+}
+
+/// The largest tail: 30 bits.
+const TAIL_MAX: u32 = (1 << 30) - 1;
+/// A key made after another of the same second advances the tail by 1 to this many: 20 random bits.
+const STEP: u32 = 1 << 20;
+
+/// A tail as 6 base32 digits, the most significant first, so that its text order is its number order.
+fn tail(n: u32) -> String {
+    (0..6).rev().map(|i| CROCKFORD[(n >> (5 * i) & 31) as usize] as char).collect()
+}
+
+fn tail_number(s: &str) -> u32 {
+    s.bytes().fold(0, |n, c| n << 5 | CROCKFORD.iter().position(|d| *d == c).unwrap_or(0) as u32)
+}
+
+/// A new timekey: the time of `at` and 30 random bits, ordered after `after`, the store's greatest timekey, so that
+/// the keys the engine makes in a store are in the order they were made (§5). When `after` is of this second or
+/// later (a clock set back), the new key takes its time and advances its tail by a random step; a tail that would
+/// pass the largest takes the next second, starting below one step. Uniqueness is settled by creating the file.
+pub fn new_timekey(at: SystemTime, after: Option<&str>) -> Result<String, getrandom::Error> {
     let mut b = [0u8; 4];
     getrandom::fill(&mut b)?;
-    let n = u32::from_le_bytes(b);
-    let tail: String = (0..6).map(|i| CROCKFORD[(n >> (5 * i) & 31) as usize] as char).collect();
-    Ok(format!("{}-{tail}", time_part(at)))
+    let r = u32::from_le_bytes(b);
+    let now = time_part(at);
+    if let Some(a) = after.filter(|a| is_timekey(a) && a[..15] >= *now) {
+        let n = u64::from(tail_number(&a[16..])) + 1 + u64::from(r % STEP);
+        if n <= u64::from(TAIL_MAX) {
+            return Ok(format!("{}-{}", &a[..15], tail(n as u32)));
+        }
+        let next = UNIX_EPOCH + std::time::Duration::from_secs((secs_of(&a[..15]) + 1).max(0) as u64);
+        // the next second starts low, so a burst fills each second it takes
+        return Ok(format!("{}-{}", time_part(next), tail(r % STEP)));
+    }
+    Ok(format!("{now}-{}", tail(r & TAIL_MAX)))
 }
 
 const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";

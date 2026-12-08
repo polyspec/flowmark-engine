@@ -46,7 +46,7 @@ fn time_parts() {
 #[test]
 fn timekeys() {
     let at = UNIX_EPOCH + Duration::from_secs(1_796_657_412);
-    let k = new_timekey(at).unwrap();
+    let k = new_timekey(at, None).unwrap();
     assert!(is_timekey(&k), "{k}");
     assert!(k.starts_with(&time_part(at)));
     assert_eq!(k, k.to_lowercase());
@@ -54,8 +54,40 @@ fn timekeys() {
     for bad in ["20261207-153012-K3F9Q2", "20261207-153012-k3f9qi", "20261207153012-k3f9q2", "20261207-153012-k3f9q"] {
         assert!(!is_timekey(bad), "{bad}");
     }
-    let keys: std::collections::HashSet<String> = (0..1000).map(|_| new_timekey(at).unwrap()).collect();
+    let keys: std::collections::HashSet<String> = (0..1000).map(|_| new_timekey(at, None).unwrap()).collect();
     assert!(keys.len() > 990, "30 random bits: {} distinct of 1000", keys.len());
+}
+
+/// A key made after another comes after it (§5): in the same second, after a clock set back, and past the largest
+/// tail, which takes the next second, across a day, a month and a year.
+#[test]
+fn timekeys_come_after_the_last() {
+    let at = UNIX_EPOCH + Duration::from_secs(1_796_657_412); // 20261207-153012
+    let mut last = new_timekey(at, None).unwrap();
+    for _ in 0..10_000 {
+        let k = new_timekey(at, Some(&last)).unwrap();
+        assert!(is_timekey(&k) && k > last, "{k} after {last}");
+        last = k;
+    }
+    // 10,000 keys of one second pass its 30 bits by about 2,048 each, so they reach about five seconds on
+    assert!(last.as_str() > "20261207-153016" && last.as_str() < "20261207-153019", "{last}");
+    // a clock set back still comes after
+    let back = UNIX_EPOCH + Duration::from_secs(1_796_657_412 - 3600);
+    assert!(new_timekey(back, Some(&last)).unwrap() > last);
+    // a later second starts its own, with a random tail
+    let later = UNIX_EPOCH + Duration::from_secs(1_796_657_412 + 60);
+    assert!(new_timekey(later, Some(&last)).unwrap().starts_with("20261207-153112-"));
+    // the largest tail goes to the next second, across a year end
+    for (from, to) in [
+        ("20261231-235959-zzzzzz", "20270101-000000-"),
+        ("20240228-235959-zzzzzz", "20240229-000000-"),
+        ("20261130-235959-zzzzzz", "20261201-000000-"),
+    ] {
+        let k = new_timekey(UNIX_EPOCH, Some(from)).unwrap();
+        assert!(k.starts_with(to) && is_timekey(&k), "{from} -> {k}");
+    }
+    // a name that is not a timekey is not followed
+    assert!(new_timekey(at, Some("20991231-235959-ZZZZZZ")).unwrap().starts_with("20261207-153012-"));
 }
 
 #[test]

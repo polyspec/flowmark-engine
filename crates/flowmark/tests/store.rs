@@ -271,7 +271,8 @@ fn key_order_walk_matches_the_index() {
     for i in 0..25 {
         made.push(st.insert("note", None, fields(&[("body", s(&format!("n{i}")))])).unwrap());
     }
-    made.sort();
+    // made within a second or two, the keys are still in the order they were made (§5)
+    assert!(made.is_sorted(), "{made:?}");
     let mut walked = Vec::new();
     let mut offset = 0;
     loop {
