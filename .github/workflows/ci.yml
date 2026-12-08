@@ -60,9 +60,13 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, ext: "" }
-          - { os: macos-latest, target: aarch64-apple-darwin, ext: "" }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: ".exe" }
+          # platform: the name of the soksak registry for the sidecar package of this target
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, ext: "", platform: linux-x64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, ext: "", platform: linux-arm64 }
+          - { os: macos-latest, target: aarch64-apple-darwin, ext: "", platform: darwin-arm64 }
+          - { os: macos-13, target: x86_64-apple-darwin, ext: "", platform: darwin-x64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: ".exe", platform: windows-x64 }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, ext: ".exe", platform: windows-arm64 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -79,6 +83,23 @@ jobs:
           for b in flowmark flowmark-sidecar; do
             cp "target/release/$b${{ matrix.ext }}" "dist/$b-$GITHUB_REF_NAME-${{ matrix.target }}${{ matrix.ext }}"
           done
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # the sidecar package of the soksak registry: npm pack (which keeps the execute bit) of the folder that holds
+      # sidecar.json and the built executable, named <file name>-<version>-<platform>.tgz
+      - name: pack the sidecar for the soksak registry
+        shell: bash
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          node -e '
+            const fs = require("fs"), [v, ext] = process.argv.slice(1), exe = "target/release/flowmark-sidecar" + ext;
+            const edit = (f, g) => { const j = JSON.parse(fs.readFileSync(f, "utf8")); g(j); fs.writeFileSync(f, JSON.stringify(j, null, 2) + "\n"); };
+            edit("package.json", (j) => { j.version = v; j.files = ["sidecar.json", exe]; });
+            edit("sidecar.json", (j) => { j.executable = exe; });' "$v" "${{ matrix.ext }}"
+          f="$(npm pack --json | node -p 'JSON.parse(require("fs").readFileSync(0)).at(-1).filename')"
+          mv "$f" "dist/soksak-sidecar-flowmark-engine-$v-${{ matrix.platform }}.tgz"
+          tar -tzvf "dist/soksak-sidecar-flowmark-engine-$v-${{ matrix.platform }}.tgz"
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.target }}
@@ -95,6 +116,8 @@ jobs:
           pattern: dist-*
           merge-multiple: true
           path: dist
+      # the sha256 of each file, which the registry entry of a sidecar release names
+      - run: cd dist && sha256sum * | tee SHA256SUMS
       - env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
