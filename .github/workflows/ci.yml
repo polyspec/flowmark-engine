@@ -1,10 +1,14 @@
 # Build, lint and test on the three platforms the engine promises the same meaning on (design K8).
+#
+# The rule: a pull request runs this, and a merge to main does not (the pull request ran it on what is merged). A tag
+# `vX.Y.Z` runs it and, when every job passes, releases: the tag must equal the workspace version, and the release
+# carries the binaries of each platform.
 name: ci
 
 on:
-  push:
-    branches: [main]
   pull_request:
+  push:
+    tags: ["v*"]
 
 permissions:
   contents: read
@@ -23,3 +27,73 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+
+  # the reference implementation of the schema rules, which the engine's schema tests follow
+  reference:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -I tests/test_schema.py
+
+  # every schema in the repository parses in mermaid, so that it renders where markdown is read
+  mermaid:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - working-directory: tests/mermaid
+        run: npm install --no-save --no-package-lock mermaid@11.12.0 jsdom@26
+      - name: parse
+        shell: bash
+        run: |
+          out=$(node tests/mermaid/schemas.mjs examples/board/index.md examples/board/README.md examples/board/README.ko.md)
+          echo "$out"
+          ! grep -q FAIL <<<"$out"
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, reference, mermaid]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, ext: "" }
+          - { os: macos-latest, target: aarch64-apple-darwin, ext: "" }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: ".exe" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: the tag is the workspace version
+        shell: bash
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, workspace version $v"; exit 1; }
+      - run: cargo build --release --locked -p flowmark --bins
+      - name: name the binaries by platform
+        shell: bash
+        run: |
+          mkdir dist
+          for b in flowmark flowmark-sidecar; do
+            cp "target/release/$b${{ matrix.ext }}" "dist/$b-$GITHUB_REF_NAME-${{ matrix.target }}${{ matrix.ext }}"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes

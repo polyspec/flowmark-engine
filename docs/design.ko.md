@@ -555,10 +555,10 @@ store.migrate()?;
 **상태 (2026-12-07):** 1~8단계를 구현했다. 시험은 `crates/flowmark/tests/`에 있다: `schema`, `codec`, `keys`, `store`, `index`, `check`, `migrate`, `faces`. 실제 데이터 11,325개의 왕복, 두 예제의 스키마, 그리고 두 예제 사본의 `check` 보고가 참조 구현 `tools/check_store.py`와 같은지(레코드 수, 엔티티와 필드별 끊긴 참조 수, 그 밖의 문제 없음)는 `--ignored` 선택 시험이다. 마지막 것은 python3가 있어야 한다. 확인한 범위는 다음과 같다.
 
 - macOS(aarch64)에서 모든 시험이 통과했다.
-- Linux(x86_64-unknown-linux-gnu)와 Windows(x86_64-pc-windows-msvc)는 `cargo clippy --all-targets -D warnings`로 타입 검사만 통과했다. 실행 시험은 `.github/workflows/ci.yml`의 세 플랫폼 CI가 한다. 아직 원격 저장소가 없어서 돌려 보지 않았다.
+- Linux(x86_64-unknown-linux-gnu)와 Windows(x86_64-pc-windows-msvc)의 실행 시험은 `.github/workflows/ci.yml`의 세 플랫폼 CI가 한다. 로컬에서는 `cargo clippy --all-targets -D warnings`로 타입 검사만 한다.
 - 시험이 결함을 잡는지는 규칙을 일부러 고장 내서 확인했다: racy 규칙, 전이 검사, 쓰기 잠금, 재시도의 `Unchanged`, 같은 상태로 가는 간선 거부. 모두 시험이 실패했다.
 
-CI는 macOS, Linux, Windows 세 플랫폼에서 돌린다(K8).
+CI는 macOS, Linux, Windows 세 플랫폼에서 돌린다(K8). 검증은 로컬이 아니라 CI가 한다. pull request가 CI를 돌리고 `main` 머지는 돌리지 않는다. 태그 `vX.Y.Z`(워크스페이스 버전과 같아야 한다)는 CI를 돌리고, 모두 통과하면 세 플랫폼의 실행 파일로 릴리스한다.
 
 ## 16. 참고한 선례
 
@@ -616,7 +616,7 @@ CI는 macOS, Linux, Windows 세 플랫폼에서 돌린다(K8).
 
 같은 사용자의 두 Rust 프로젝트(flowmark-engine, keyvault)가 같은 문장으로 따른다. 두 세션이 서로의 원문을 읽고 항목마다 근거를 주고받아 합의했다. 다른 원칙과 마찬가지로, 문제에서 나온 이유가 바뀌면 다시 따진다(H).
 
-A. 라이브러리는 사용자 문구를 만들지 않는다. 오류는 enum(위치·규칙을 필드로)이고, 문구는 실행 파일이 locales 카탈로그로 만든다. CI에서 카탈로그 키·변수 일치를 검사한다. 외부 crate의 오류 문구는 사용자 경로로 내보내지 않고 우리 코드와 위치 필드로 바꾸며, 원래 오류는 `source()`로만 남긴다.
+A. 라이브러리는 사용자 문구를 만들지 않는다. 오류는 enum(위치·규칙을 필드로)이고, CLI와 MCP는 그것을 JSON으로 낸다. 외부 crate의 오류 문구는 사용자 경로로 내보내지 않고 우리 코드와 위치 필드로 바꾸며, 원래 오류는 `source()`로만 남긴다.
 B. 파일 쓰기는 같은 폴더 임시 파일 → sync_all(macOS는 barrier, §9) → rename → 폴더 sync다. 백업·부산물도 같다. 실패하면 임시 파일을 지우고, 시작할 때 남은 임시 파일을 치운다.
 C. 동시 실행 배제는 `File::lock`/`try_lock`이다.
 D. edition 2024, `rust-toolchain.toml`로 툴체인 고정, Cargo.lock 커밋, `=` 고정은 형식 호환 의존성만.

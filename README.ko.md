@@ -49,3 +49,12 @@ cargo build --release   # target/release/flowmark
 cargo test              # 필수 시험
 cargo test -- --ignored # private/의 실제 데이터 사본이 있을 때의 선택 시험
 ```
+
+## CI와 릴리스
+
+검증은 CI가 한다. `.github/workflows/ci.yml`이 Linux, macOS, Windows에서 빌드, 린트, 시험을 하고, 참조 구현의 스키마
+규칙과 모든 스키마가 mermaid로 파싱되는지 확인한다.
+
+- 변경은 pull request로 `main`에 들어간다. pull request에서 CI가 돌고, `main`에 머지할 때는 돌지 않는다.
+- 릴리스는 `Cargo.toml`의 워크스페이스 버전과 같은 태그 `vX.Y.Z`다. 태그가 CI를 돌리고, 모든 작업이 통과하면 각 플랫폼의
+  `flowmark`, `flowmark-sidecar` 실행 파일을 GitHub 릴리스로 낸다.

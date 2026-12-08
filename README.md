@@ -100,3 +100,12 @@ cargo build --release   # target/release/flowmark
 cargo test              # the required tests
 cargo test -- --ignored # the optional tests on the real-data copies in private/, when present
 ```
+
+## CI and releases
+
+Verification is CI's: `.github/workflows/ci.yml` builds, lints and tests on Linux, macOS and Windows, checks the
+reference schema rules and that every schema parses in mermaid.
+
+- A change goes to `main` by a pull request; the pull request runs CI, and the merge to `main` does not.
+- A release is a tag `vX.Y.Z` equal to the workspace version in `Cargo.toml`. The tag runs CI, and when every job
+  passes it releases: the `flowmark` and `flowmark-sidecar` binaries of each platform on a GitHub release.
