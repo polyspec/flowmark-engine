@@ -1,8 +1,8 @@
 # Build, lint and test on the three platforms the engine promises the same meaning on (design K8).
 #
 # The rule: a pull request runs this, and a merge to main does not (the pull request ran it on what is merged). A tag
-# `vX.Y.Z` runs it and, when every job passes, releases: the tag must equal the workspace version, and the release
-# carries the binaries of each platform.
+# `vX.Y.Z` runs it and, when every job passes, releases: the tag must equal the workspace version and have a section
+# in CHANGELOG.md, and the release carries the binaries of each platform and their timings.
 name: ci
 
 on:
@@ -31,6 +31,27 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
 
+  # the board's timings on 50,000 posts, each platform's in the job's summary and in the release
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release --locked -p board --bin board-bench
+      - name: run
+        shell: bash
+        run: |
+          target/release/board-bench "$RUNNER_TEMP/bench-store" 50000 > "bench-${{ matrix.os }}.md"
+          cat "bench-${{ matrix.os }}.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.os }}
+          path: bench-${{ matrix.os }}.md
+
   # the reference implementation of the schema rules, which the engine's schema tests follow
   reference:
     runs-on: ubuntu-latest
@@ -55,7 +76,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, reference, mermaid]
+    needs: [test, bench, reference, mermaid]
     strategy:
       fail-fast: true
       matrix:
@@ -95,6 +116,22 @@ jobs:
           pattern: dist-*
           merge-multiple: true
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bench-*
+          merge-multiple: true
+          path: bench
+      - uses: actions/checkout@v4
+        with:
+          path: src
+      # the release's notes: its section of CHANGELOG.md, then each platform's timings
+      - name: notes
+        shell: bash
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          awk -v h="## $v" '$0==h{on=1;next} /^## /{on=0} on' src/CHANGELOG.md > notes.md
+          test -s notes.md || { echo "CHANGELOG.md has no section ## $v"; exit 1; }
+          for f in bench/*.md; do echo; cat "$f"; done >> notes.md
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file notes.md

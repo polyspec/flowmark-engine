@@ -38,3 +38,8 @@ cargo run --release -p board -- ~/board --addr 127.0.0.1:9000
 
 화면은 [src/lib.rs](src/lib.rs)에 있고, [tests/board.rs](tests/board.rs)가 그것을 직접 불러 기능마다 받아들이는 경우와
 거부하는 경우를 시험한다. [src/main.rs](src/main.rs)는 HTTP 서버다.
+
+## 시간
+
+`board-bench <빈 폴더> [글 수]`는 글을 손으로 쓴 저장소(기본 5만 개)를 만들고, 요청 종류마다 서버가 답하듯
+`board::handle`로 시간을 잰다. CI가 Linux, macOS, Windows에서 돌리고, 표는 각 실행의 요약과 각 릴리스의 노트에 있다.

@@ -56,5 +56,7 @@ cargo test -- --ignored # private/의 실제 데이터 사본이 있을 때의 �
 규칙과 모든 스키마가 mermaid로 파싱되는지 확인한다.
 
 - 변경은 pull request로 `main`에 들어간다. pull request에서 CI가 돌고, `main`에 머지할 때는 돌지 않는다.
-- 릴리스는 `Cargo.toml`의 워크스페이스 버전과 같은 태그 `vX.Y.Z`다. 태그가 CI를 돌리고, 모든 작업이 통과하면 각 플랫폼의
-  `flowmark`, `flowmark-sidecar` 실행 파일을 GitHub 릴리스로 낸다.
+- CI는 각 플랫폼에서 글 5만 개로 게시판의 시간을 재서(`board-bench`) 실행 요약에 남긴다.
+- 릴리스는 0.0.1부터 패치 릴리스를 차례로 쌓는다. 릴리스는 `Cargo.toml`의 워크스페이스 버전과 같은 태그 `vX.Y.Z`이고,
+  `CHANGELOG.md`에 그 절이 있어야 한다. 태그가 CI를 돌리고, 모든 작업이 통과하면 각 플랫폼의 `flowmark`,
+  `flowmark-sidecar` 실행 파일을 GitHub 릴리스로 내고, 노트는 변경 기록의 그 절과 시간표다.
