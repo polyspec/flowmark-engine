@@ -248,6 +248,11 @@ fn list_filters_orders_and_pages() {
     assert_eq!(keys(&page.items), ["C", "D", "A", "B"]);
     let page = st.list("task", &q(vec![], Some(("rank", false)), 2, 1)).unwrap();
     assert_eq!((keys(&page.items), page.has_more), (vec!["C"], true));
+    // the key's own field, through the index when a filter is given
+    let page = st.list("task", &q(vec![], Some(("id", true)), 1, 2)).unwrap();
+    assert_eq!((keys(&page.items), page.has_more), (vec!["C", "B"], true));
+    let page = st.list("task", &q(vec![("tags", Pred::Contains(s("y")))], Some(("id", true)), 0, 10)).unwrap();
+    assert_eq!(keys(&page.items), ["D", "C"]);
     // refused queries
     assert!(st.list("task", &q(vec![("title", Pred::Missing)], None, 0, 1)).is_err(), "a placed field is not indexed");
     assert!(st.list("task", &q(vec![("points", Pred::Contains(Value::Int(1)))], None, 0, 1)).is_err());
@@ -278,10 +283,24 @@ fn key_order_walk_matches_the_index() {
         }
     }
     assert_eq!(walked, made);
-    // the same order through the index (an order on the key's own field is not offered, so filter on nothing
-    // but force the index with an always-true range on another entity is not possible: compare with the index)
     let ix = st.index(st.schema.entity("note").unwrap()).unwrap();
     assert_eq!(ix.entries.keys().cloned().collect::<Vec<_>>(), made);
+    // the key's own field orders by the key in either direction; descending walks the folders backwards
+    let order = |desc| Some(("id".to_string(), desc));
+    let mut back = Vec::new();
+    let mut offset = 0;
+    loop {
+        let page = st.list("note", &Query { order: order(true), offset, limit: 7, ..Default::default() }).unwrap();
+        back.extend(page.items.iter().map(|i| i.key.clone()));
+        offset += 7;
+        if !page.has_more {
+            break;
+        }
+    }
+    made.reverse();
+    assert_eq!(back, made);
+    let page = st.list("note", &Query { order: order(false), limit: 3, ..Default::default() }).unwrap();
+    assert_eq!(keys(&page.items), made.iter().rev().take(3).cloned().collect::<Vec<_>>());
 }
 
 #[test]

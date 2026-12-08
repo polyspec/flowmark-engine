@@ -573,9 +573,11 @@ impl Store {
         true
     }
 
-    /// Keys in key order from `offset`, `limit + 1` at most, reading only folder and file names (§10).
-    fn walk_keys(&self, e: &Entity, offset: usize, want: usize) -> Result<Vec<String>> {
-        fn visit(dir: &Path, skip: &mut usize, want: usize, out: &mut Vec<String>) -> Result<()> {
+    /// Keys in key order, or its reverse, from `offset`, `limit + 1` at most, reading only folder and file names
+    /// (§10). A key-ordered template puts records only in its deepest folders, so a folder's files and its
+    /// subfolders never interleave.
+    fn walk_keys(&self, e: &Entity, offset: usize, want: usize, desc: bool) -> Result<Vec<String>> {
+        fn visit(dir: &Path, skip: &mut usize, want: usize, desc: bool, out: &mut Vec<String>) -> Result<()> {
             let mut dirs = Vec::new();
             let mut keys = Vec::new();
             let entries = match fs::read_dir(dir) {
@@ -600,6 +602,11 @@ impl Store {
                 }
             }
             keys.sort();
+            dirs.sort();
+            if desc {
+                keys.reverse();
+                dirs.reverse();
+            }
             for k in keys {
                 if out.len() >= want {
                     return Ok(());
@@ -610,18 +617,17 @@ impl Store {
                     out.push(k);
                 }
             }
-            dirs.sort();
             for d in dirs {
                 if out.len() >= want {
                     return Ok(());
                 }
-                visit(&dir.join(d), skip, want, out)?;
+                visit(&dir.join(d), skip, want, desc, out)?;
             }
             Ok(())
         }
         let mut out = Vec::new();
         let mut skip = offset;
-        visit(&self.root.join(e.file.folder()), &mut skip, want, &mut out)?;
+        visit(&self.root.join(e.file.folder()), &mut skip, want, desc, &mut out)?;
         Ok(out)
     }
 
@@ -641,14 +647,24 @@ impl Store {
                 _ => {}
             }
         }
+        // the key's own field orders by the key, in either direction
+        let by_key = match &q.order {
+            None => Some(false),
+            Some((name, desc)) if *name == e.key_name => Some(*desc),
+            Some(_) => None,
+        };
         if let Some((name, _)) = &q.order
-            && (e.field(name).is_none_or(|f| f.place != Place::Front || f.list))
+            && by_key.is_none()
+            && e.field(name).is_none_or(|f| f.place != Place::Front || f.list)
         {
             return Err(invalid("", name, "order_field"));
         }
         let want = q.limit.saturating_add(1);
-        let keys: Vec<String> = if q.filter.is_empty() && q.order.is_none() && Self::key_ordered(e) {
-            self.walk_keys(e, q.offset, want)?
+        let keys: Vec<String> = if let Some(desc) = by_key
+            && q.filter.is_empty()
+            && Self::key_ordered(e)
+        {
+            self.walk_keys(e, q.offset, want, desc)?
         } else {
             let ix = self.index(e)?;
             let mut rows: Vec<(&String, Option<&Fields>)> = ix
@@ -657,7 +673,9 @@ impl Store {
                 .map(|(k, x)| (k, x.front.as_ref().ok()))
                 .filter(|(_, f)| q.filter.iter().all(|(name, p)| f.is_some_and(|f| matches(f.get(name), p))))
                 .collect();
-            if let Some((name, desc)) = &q.order {
+            if by_key == Some(true) {
+                rows.reverse();
+            } else if let (None, Some((name, desc))) = (by_key, &q.order) {
                 rows.sort_by(|(ka, a), (kb, b)| {
                     let va = a.and_then(|f| f.get(name));
                     let vb = b.and_then(|f| f.get(name));
