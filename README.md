@@ -62,18 +62,15 @@ flowmark delete task T1
 flowmark check                 # every problem of the store; changes nothing
 flowmark migrate [--plan]      # move the records to a changed schema
 flowmark mcp                   # the same operations as an MCP server over stdio
-flowmark serve                 # answer the CLI from a watched index until ended
 ```
 
 `--store <dir>` names the store; without it the nearest folder above the working one whose `index.md` holds an
 `erDiagram` is used. The exit code groups the errors: 0 success, 2 argument, 3 not found, 4 conflict, 5 refused by
 a rule, 6 a file that does not read, 7 locked by an unfinished migrate, 8 file system, 9 `check` found problems.
 
-The CLI runs the operation itself; a write that checks a unique value or takes the last rank stats the whole
-entity (on APFS, `insert`: about 40 ms at 10,000 records, about 0.3 s at 100,000). When the store's server runs
-(`flowmark mcp` or `flowmark serve`), the CLI asks it instead: the server keeps the index current from the OS's
-change notifications and skips the stat (`insert` about 22 ms at 100,000 records). The server is optional; the
-results are the same.
+The CLI runs each call by itself; a write that checks a unique value or takes the last rank stats the whole
+entity (on APFS, `insert`: about 40 ms at 10,000 records, about 0.3 s at 100,000). The MCP server keeps the index
+in memory, current from the OS's change notifications, and skips the stat.
 
 ## Install and register
 

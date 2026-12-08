@@ -16,10 +16,9 @@ git이 이력을 지키고, 엔진이 모든 쓰기를 스키마로 검사한다
 실행 파일 하나가 CLI와 MCP 서버(`flowmark mcp`) 두 얼굴을 갖고, 둘 다 JSON을 주고받는다. 동작은 `schema`, `get`,
 `list`, `insert`, `update`, `delete`, `next`, `check`, `migrate`다.
 
-CLI는 스스로 실행한다. 유일 값을 검사하거나 마지막 rank를 잡는 쓰기는 엔티티 전체를 stat한다(APFS, `insert`: 레코드
-1만 개 약 40ms, 10만 개 약 0.3초). 그 저장소의 서버(`flowmark mcp` 또는 `flowmark serve`)가 떠 있으면 CLI는 서버에
-묻는다. 서버는 OS 변경 알림으로 색인을 최신으로 두므로 stat을 건너뛴다(10만 개에서 `insert` 약 22ms). 서버는
-선택이고, 결과는 같다.
+CLI는 매번 혼자 실행한다. 유일 값을 검사하거나 마지막 rank를 잡는 쓰기는 엔티티 전체를 stat한다(APFS, `insert`:
+레코드 1만 개 약 40ms, 10만 개 약 0.3초). MCP 서버는 OS 변경 알림으로 색인을 메모리에 최신으로 두므로 stat을
+건너뛴다.
 
 `--store <폴더>`가 없으면 현재 폴더에서 위로 올라가며 `erDiagram`이 있는 `index.md`를 찾는다. 종료 코드: 0 성공,
 2 인자 오류, 3 없음, 4 충돌, 5 규칙 거부, 6 읽을 수 없는 파일, 7 끝나지 않은 이전, 8 파일 시스템, 9 `check`가 문제를

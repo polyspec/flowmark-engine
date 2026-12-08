@@ -4,11 +4,10 @@
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use flowmark::api::{self, OPERATIONS};
 use flowmark::index::Watch;
-use flowmark::{Error, Store, serve};
+use flowmark::{Error, Store};
 use serde_json::{Map, Value as Json, json};
 
 const USAGE: &str = "usage: flowmark [--store <dir>] <operation> …
@@ -21,10 +20,7 @@ const USAGE: &str = "usage: flowmark [--store <dir>] <operation> …
   next <entity> <key>
   check
   migrate [--plan]
-  mcp      the MCP server over stdio; it also serves the CLI while it runs
-  serve    serve the CLI: answer it from a watched index until ended
-
-A CLI call is answered by the store's server when one runs, and runs itself otherwise.";
+  mcp      the MCP server over stdio";
 
 fn usage(name: &str, rule: &'static str) -> Error {
     Error::Argument { name: name.to_string(), rule }
@@ -102,30 +98,23 @@ fn run_cli(argv: Vec<String>) -> Result<(Json, i32), Error> {
     }
     let Some(op) = pos.first().cloned() else { return Err(usage("operation", "required")) };
     let root = store_root(store)?;
-    if op == "mcp" || op == "serve" {
+    if op == "mcp" {
         if pos.len() != 1 || !flags.is_empty() {
             return Err(usage(&op, "positional_count"));
         }
         let root = std::fs::canonicalize(&root).map_err(|e| Error::io(&root, "open", e))?;
-        let watch = Arc::new(Watch::start(&root)?);
-        if op == "serve" {
-            println!("{}", json!({ "waiting": root.to_string_lossy() }));
-            serve::serve(&root, watch, |sock| println!("{}", json!({ "serving": sock.to_string_lossy() })))?;
-        } else {
-            let (r, w) = (root.clone(), watch.clone());
-            // the CLI's server, once no other process serves the store; it ends with this process
-            std::thread::spawn(move || serve::serve(&r, w, |_| {}));
-            mcp(&root, &watch)?;
-        }
+        mcp(&root, &Watch::start(&root)?)?;
         return Ok((Json::Null, 0));
     }
     let args = cli_args(&op, &pos[1..], &flags)?;
-    let root = std::fs::canonicalize(&root).map_err(|e| Error::io(&root, "open", e))?;
-    if let Some(answer) = serve::request(&root, &op, &args) {
-        return answer;
-    }
     let s = Store::open(&root)?;
-    Ok(serve::run(&s, &op, &args))
+    Ok(match api::call(&s, &op, &args) {
+        Ok(out) => {
+            let code = if op == "check" && out["problems"].as_array().is_some_and(|p| !p.is_empty()) { 9 } else { 0 };
+            (out, code)
+        }
+        Err(e) => (json!({ "error": e.to_json() }), e.exit_code()),
+    })
 }
 
 fn tools() -> Json {
