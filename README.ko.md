@@ -3,7 +3,7 @@
 레코드는 markdown 파일이고 스키마는 mermaid 다이어그램인 레코드 저장소다. 사람과 에이전트가 파일을 읽고 고치며,
 git이 이력을 지키고, 엔진이 모든 쓰기를 스키마로 검사한다.
 
-[English](README.md) · 설계: [docs/design.ko.md](docs/design.ko.md)
+[English](README.md) · 설계: [docs/design.ko.md](docs/design.ko.md) · 예제: [게시판](examples/board/README.ko.md)
 
 ## 저장소
 

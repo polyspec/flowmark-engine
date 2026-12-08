@@ -1,0 +1,14 @@
+[package]
+name = "board"
+description = "A bulletin board on a flowmark store: list, read, write, edit and delete posts"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+flowmark = { path = "../../crates/flowmark" }
+form_urlencoded = "1"
+tiny_http = "0.12"
+
+[dev-dependencies]
+tempfile = "3"

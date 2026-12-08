@@ -3,7 +3,7 @@
 A record store whose records are markdown files and whose schema is a mermaid diagram. People and agents read and
 edit the files; git keeps their history; the engine checks every write against the schema.
 
-[한국어](README.ko.md) · Design: [docs/design.ko.md](docs/design.ko.md)
+[한국어](README.ko.md) · Design: [docs/design.ko.md](docs/design.ko.md) · Example: [a bulletin board](examples/board/README.md)
 
 ## A store
 
