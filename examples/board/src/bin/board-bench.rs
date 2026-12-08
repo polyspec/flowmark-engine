@@ -38,6 +38,13 @@ fn time(runs: usize, mut f: impl FnMut()) -> (Duration, Duration) {
     (ts[runs / 2], ts[runs - 1])
 }
 
+/// A finished step on stderr, so that a run's log shows how far it came.
+fn step(rows: &[(String, String, String)]) {
+    if let Some((label, median, max)) = rows.last() {
+        eprintln!("board-bench: {label}: {median} ms (slowest {max})");
+    }
+}
+
 fn ms(d: Duration) -> String {
     format!("{:.1}", d.as_secs_f64() * 1e3)
 }
@@ -96,6 +103,7 @@ fn run(root: &Path, n: usize) -> Result<(), Box<dyn std::error::Error>> {
         st.insert("comment", None, c)?;
     }
     once(&mut rows, &format!("set up: {n} posts written by hand"), t.elapsed());
+    step(&rows);
 
     // the index: from nothing (every file read), then from the one saved (each file stat'ed)
     // a filter reads the index (a count without one reads file names alone)
@@ -104,9 +112,11 @@ fn run(root: &Path, n: usize) -> Result<(), Box<dyn std::error::Error>> {
     let t = Instant::now();
     Store::open(&root)?.count("post", &free())?;
     once(&mut rows, "index from nothing, no watch", t.elapsed());
+    step(&rows);
     let t = Instant::now();
     Store::open(&root)?.count("post", &free())?;
     once(&mut rows, "index from the saved one, no watch", t.elapsed());
+    step(&rows);
     let watch = Watch::start(&root)?;
     let open = || Store::open_request(&root, watch.cache.clone()).expect("open");
     let t = Instant::now();
@@ -116,6 +126,7 @@ fn run(root: &Path, n: usize) -> Result<(), Box<dyn std::error::Error>> {
     }
     warm.count("post", &free())?;
     once(&mut rows, "a watched server's start: every index", t.elapsed());
+    step(&rows);
 
     // pages, as a browser asks for them
     let pages = n.div_ceil(board::PAGE);
@@ -144,6 +155,7 @@ fn run(root: &Path, n: usize) -> Result<(), Box<dyn std::error::Error>> {
             assert_eq!(r.status, 200, "{url}: {}", r.html);
         });
         rows.push((label.to_string(), ms(median), ms(max)));
+        step(&rows);
     }
 
     // writes, as the forms send them
@@ -155,6 +167,7 @@ fn run(root: &Path, n: usize) -> Result<(), Box<dyn std::error::Error>> {
         made.push(to.rsplit('/').next().unwrap_or("").to_string());
     });
     rows.push(("POST a post".into(), ms(median), ms(max)));
+    step(&rows);
     let was = "was_board=notice&was_title=bench&was_author=bench&was_tags=x&was_body=b";
     let mut it = made.iter();
     let (median, max) = time(20, || {
@@ -164,6 +177,7 @@ fn run(root: &Path, n: usize) -> Result<(), Box<dyn std::error::Error>> {
         assert!(r.location.is_some(), "edit: {}", r.html);
     });
     rows.push(("POST an edit".into(), ms(median), ms(max)));
+    step(&rows);
     let mut it = made.iter();
     let (median, max) = time(20, || {
         let k = it.next().expect("a post");
@@ -171,6 +185,7 @@ fn run(root: &Path, n: usize) -> Result<(), Box<dyn std::error::Error>> {
         assert!(r.location.is_some(), "state: {}", r.html);
     });
     rows.push(("POST a state change".into(), ms(median), ms(max)));
+    step(&rows);
     let mut it = made.iter();
     let mut comments = Vec::new();
     let (median, max) = time(20, || {
@@ -179,6 +194,7 @@ fn run(root: &Path, n: usize) -> Result<(), Box<dyn std::error::Error>> {
         comments.push(r.location.expect("a comment redirects"));
     });
     rows.push(("POST a comment".into(), ms(median), ms(max)));
+    step(&rows);
     for loc in &comments {
         let (p, c) = loc.trim_start_matches("/posts/").split_once("#c-").ok_or("comment address")?;
         board::handle(&open(), "POST", &format!("/comments/{c}/delete"), &format!("post={p}"));
@@ -191,6 +207,7 @@ fn run(root: &Path, n: usize) -> Result<(), Box<dyn std::error::Error>> {
         assert!(r.location.is_some(), "delete: {}", r.html);
     });
     rows.push(("POST a delete".into(), ms(median), ms(max)));
+    step(&rows);
 
     // a file changed by hand, then the next request: it counts at once
     let mut i = 0;
@@ -208,6 +225,7 @@ fn run(root: &Path, n: usize) -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(st.count("post", &[("author".into(), flowmark::Pred::In(vec![s("hand")]))]).expect("count"), i);
     });
     rows.push(("a post written by hand, counted by the next request".into(), ms(median), ms(max)));
+    step(&rows);
 
     let (median, _) = time(1, || {
         board::handle(&open(), "GET", "/check", "");
@@ -217,6 +235,7 @@ fn run(root: &Path, n: usize) -> Result<(), Box<dyn std::error::Error>> {
         ms(median),
         String::new(),
     ));
+    step(&rows);
 
     println!("### board-bench: {n} posts, {} {}\n", std::env::consts::OS, std::env::consts::ARCH);
     println!("| | median ms | slowest ms |\n|---|---:|---:|");
