@@ -3,6 +3,13 @@
 Each release is a tag `vX.Y.Z` equal to the workspace version; its notes are its section here, followed by the
 board's timings on each platform (see README, CI and releases).
 
+## 0.0.2
+
+- `count` without a filter answers by the index's length instead of a pass over it.
+- A test pages and counts an index of 20,000 records against one pass over its entries.
+- The test that reads are no change takes the notifications of its own setup first; macOS's FSEvents delivered
+  them late, and the test failed in 0.0.1's tag run.
+
 ## 0.0.1
 
 The first release.

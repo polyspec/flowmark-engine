@@ -348,6 +348,10 @@ fn reads_are_no_change() {
     let h = Arc::clone(&heard);
     let watch = Watch::start_with(&root, Some(Box::new(move |paths, _| h.lock().unwrap().extend(paths)))).unwrap();
     let ws = Store::open_watched(&root, watch.cache.clone()).unwrap();
+    // the insert's own notifications can arrive after the watch starts (FSEvents delivers them late): they are
+    // taken first, so that only what the reads below cause is heard
+    watch.cache.sync(&root).unwrap();
+    heard.lock().unwrap().clear();
     for _ in 0..3 {
         ws.get("task", "T1").unwrap();
         ws.list("task", &flowmark::Query { limit: 10, ..Default::default() }).unwrap();
