@@ -47,5 +47,5 @@ claude mcp add --scope project flowmark -- flowmark --store <저장소 폴더> m
 ```sh
 cargo build --release   # target/release/flowmark
 cargo test              # 필수 시험
-cargo test -- --ignored # examples/의 실제 데이터 사본이 있을 때의 선택 시험
+cargo test -- --ignored # private/의 실제 데이터 사본이 있을 때의 선택 시험
 ```

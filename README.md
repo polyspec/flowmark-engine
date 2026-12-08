@@ -96,5 +96,5 @@ claude mcp add --scope project flowmark -- flowmark --store <store folder> mcp
 ```sh
 cargo build --release   # target/release/flowmark
 cargo test              # the required tests
-cargo test -- --ignored # the optional tests on the real-data copies in examples/, when present
+cargo test -- --ignored # the optional tests on the real-data copies in private/, when present
 ```

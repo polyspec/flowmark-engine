@@ -234,13 +234,13 @@ proptest! {
     }
 }
 
-/// The real-data copies under `examples/` (§19 I): every record reads and writes back to the same bytes. Optional,
+/// The real-data copies under `private/` (§19 I): every record reads and writes back to the same bytes. Optional,
 /// since the copies are private: `cargo test -- --ignored` where they are present.
 #[test]
 #[ignore]
 fn real_fixtures_round_trip() {
     let stores = common::example_stores();
-    assert!(!stores.is_empty(), "no store under examples/");
+    assert!(!stores.is_empty(), "no store under private/");
     for store in stores {
         let schema = Schema::from_index(&std::fs::read_to_string(store.join("index.md")).unwrap()).unwrap();
         let mut n = 0;

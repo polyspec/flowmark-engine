@@ -1,4 +1,5 @@
 target/
 # copies of private real data: never published (user decision, 2026-12-07)
-examples/
+private/
 __pycache__/
+.DS_Store

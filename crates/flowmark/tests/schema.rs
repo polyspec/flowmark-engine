@@ -271,12 +271,12 @@ fn design_document_examples_parse() {
     }
 }
 
-/// The real-data copies under `examples/` (§19 I): their schemas read. Optional, since the copies are private.
+/// The real-data copies under `private/` (§19 I): their schemas read. Optional, since the copies are private.
 #[test]
 #[ignore]
 fn real_fixture_schemas_parse() {
     let stores = common::example_stores();
-    assert!(!stores.is_empty(), "no store under examples/");
+    assert!(!stores.is_empty(), "no store under private/");
     for p in stores {
         let text = std::fs::read_to_string(p.join("index.md")).unwrap();
         Schema::from_index(&text).unwrap_or_else(|e| panic!("{p:?}: {e}"));

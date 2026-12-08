@@ -11,6 +11,6 @@ for (const f of process.argv.slice(2)) {
   try {
     const d = await mermaid.mermaidAPI.getDiagramFromText(text);
     const ents = [...d.db.getEntities().values()];
-    console.log(ver, 'OK', f.split('examples/')[1], ents.map(e => `${e.label}(${e.attributes.length})`).join(' '), 'rels', d.db.getRelationships().length);
+    console.log(ver, 'OK', f, ents.map(e => `${e.label}(${e.attributes.length})`).join(' '), 'rels', d.db.getRelationships().length);
   } catch (e) { console.log(ver, 'FAIL', f, String(e.message).split('\n').slice(0, 3).join(' / ')); }
 }

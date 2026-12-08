@@ -156,7 +156,7 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// The report of `check` on a copy of each real-data store under `examples/` matches the reference checker
+/// The report of `check` on a copy of each real-data store under `private/` matches the reference checker
 /// `tools/check_store.py` (§15 step 6, §19 F): the same records, the same dangling references by entity and field,
 /// and nothing else from either. Optional, since the copies are private and the reference needs python3:
 /// `cargo test -- --ignored` where they are present. `check` writes its index, so it runs on a copy.
@@ -165,7 +165,7 @@ fn copy_dir(from: &Path, to: &Path) {
 fn real_fixtures_check_like_the_reference() {
     use std::collections::BTreeMap;
     let stores = common::example_stores();
-    assert!(!stores.is_empty(), "no store under examples/");
+    assert!(!stores.is_empty(), "no store under private/");
     let reference = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/check_store.py");
     for src in stores {
         let dir = tempfile::tempdir().unwrap();
