@@ -662,6 +662,9 @@ fn update_paths(root: &Path, e: &Entity, ix: &mut EntityIndex, paths: &[PathBuf]
 }
 
 /// A subscription to the OS's change notifications for a store (§10). Dropping it ends the subscription.
+/// Told of the changes of a watched store: the changed paths, and whether events were lost.
+pub type Listener = Box<dyn Fn(Vec<PathBuf>, bool) + Send + 'static>;
+
 pub struct Watch {
     _watcher: notify::RecommendedWatcher,
     pub cache: Arc<Cache>,
@@ -670,6 +673,12 @@ pub struct Watch {
 impl Watch {
     /// Subscribe before the first scan, so no change between the two is missed.
     pub fn start(root: &Path) -> Result<Watch> {
+        Watch::start_with(root, None)
+    }
+
+    /// `start`, and also tell `listener` of each change after the index has noted it: the changed paths outside
+    /// `.flowmark/`, and whether events were lost (then every record may have changed).
+    pub fn start_with(root: &Path, listener: Option<Listener>) -> Result<Watch> {
         use notify::Watcher;
         let cache = Arc::new(Cache::default());
         let c = Arc::clone(&cache);
@@ -683,12 +692,21 @@ impl Watch {
                     .into_iter()
                     .filter(|p| !p.starts_with(&state) || p.starts_with(&cookies))
                     .partition(|p| p.starts_with(&cookies));
+                let told = (rescan || !paths.is_empty()).then(|| paths.clone());
                 if rescan || !paths.is_empty() || !mine.is_empty() {
                     c.note(paths, rescan, mine);
                 }
+                if let (Some(l), Some(paths)) = (&listener, told) {
+                    l(paths, rescan);
+                }
             }
             // an error of the notification stream means events may be lost: read everything again
-            Err(_) => c.note([], true, Vec::new()),
+            Err(_) => {
+                c.note([], true, Vec::new());
+                if let Some(l) = &listener {
+                    l(Vec::new(), true);
+                }
+            }
         })
         .map_err(|e| Error::io(root, "watch", std::io::Error::other(e.to_string())))?;
         watcher

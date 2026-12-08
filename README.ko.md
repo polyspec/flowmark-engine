@@ -20,6 +20,14 @@ CLI는 매번 혼자 실행한다. 유일 값을 검사하거나 마지막 rank�
 레코드 1만 개 약 40ms, 10만 개 약 0.3초). MCP 서버는 OS 변경 알림으로 색인을 메모리에 최신으로 두므로 stat을
 건너뛴다.
 
+사이드카(`flowmark sidecar`, 또는 인자 없이 시작하는 실행 파일 `flowmark-sidecar`)는 영역마다 네이티브 프로세스를
+하나씩 두는 호스트를 위한 세 번째 얼굴이다. 한 줄에 `{"surface", "root", "cids"?, "body": {"operation", …}}`를 받고
+`{"surface", "cids"?, "body"}`로 답하며, body는 결과이거나 `{"error": …}`다. 표면은 먼저 자기 root 기준의 저장소
+폴더를 연다: `{"operation": "open", "store": ".kanban", "schema"?: "<index.md 내용>"}`. `index.md`가 없는 저장소는
+`schema`로 만든다. 그 뒤 표면의 다른 동작은 그 저장소에 대해 실행되고, 엔진이 썼든 손으로 고쳤든 저장소 파일의 변경은
+`{"event": "changed", "paths": [...], "lost": bool}`로 표면에 전달된다. `{"surface", "root", "closed": true}`는 표면을
+끝내고 `{"surface", "closed": true}`로 답한다.
+
 `--store <폴더>`가 없으면 현재 폴더에서 위로 올라가며 `erDiagram`이 있는 `index.md`를 찾는다. 종료 코드: 0 성공,
 2 인자 오류, 3 없음, 4 충돌, 5 규칙 거부, 6 읽을 수 없는 파일, 7 끝나지 않은 이전, 8 파일 시스템, 9 `check`가 문제를
 찾음.

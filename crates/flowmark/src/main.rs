@@ -20,7 +20,8 @@ const USAGE: &str = "usage: flowmark [--store <dir>] <operation> …
   next <entity> <key>
   check
   migrate [--plan]
-  mcp      the MCP server over stdio";
+  mcp      the MCP server over stdio
+  sidecar  the sidecar over stdio: lines of {surface, root, body}; needs no --store";
 
 fn usage(name: &str, rule: &'static str) -> Error {
     Error::Argument { name: name.to_string(), rule }
@@ -97,6 +98,13 @@ fn run_cli(argv: Vec<String>) -> Result<(Json, i32), Error> {
         }
     }
     let Some(op) = pos.first().cloned() else { return Err(usage("operation", "required")) };
+    if op == "sidecar" {
+        if pos.len() != 1 || !flags.is_empty() || store.is_some() {
+            return Err(usage(&op, "positional_count"));
+        }
+        flowmark::sidecar::run()?;
+        return Ok((Json::Null, 0));
+    }
     let root = store_root(store)?;
     if op == "mcp" {
         if pos.len() != 1 || !flags.is_empty() {

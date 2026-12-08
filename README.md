@@ -62,7 +62,16 @@ flowmark delete task T1
 flowmark check                 # every problem of the store; changes nothing
 flowmark migrate [--plan]      # move the records to a changed schema
 flowmark mcp                   # the same operations as an MCP server over stdio
+flowmark sidecar               # the same operations as a sidecar over stdio (also the executable flowmark-sidecar)
 ```
+
+The sidecar serves a host that runs one native process per domain. Each line in is
+`{"surface", "root", "cids"?, "body": {"operation", …}}` and each answer is `{"surface", "cids"?, "body"}`, whose
+body is the result or `{"error": …}`. A surface first opens a store folder relative to its root,
+`{"operation": "open", "store": ".kanban", "schema"?: "<index.md text>"}`; `schema` creates a store that has no
+`index.md`. The surface's other operations then act on that store, and every change of the store's files, by the
+engine or by hand, is sent to the surface as `{"event": "changed", "paths": [...], "lost": bool}`.
+`{"surface", "root", "closed": true}` ends the surface and is answered `{"surface", "closed": true}`.
 
 `--store <dir>` names the store; without it the nearest folder above the working one whose `index.md` holds an
 `erDiagram` is used. The exit code groups the errors: 0 success, 2 argument, 3 not found, 4 conflict, 5 refused by
