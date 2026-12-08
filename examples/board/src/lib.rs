@@ -373,9 +373,20 @@ fn show_board(st: &Store, id: &str, q: &str) -> Response {
     if !author.is_empty() {
         filter.push(("author".into(), is(author)));
     }
-    let total = match st.count("post", &filter) {
-        Ok(n) => n,
-        Err(e) => return failure(&e),
+    // each state's count, for the tabs; the list's own count is its tab's unless a tag or an author narrows it
+    let mut tabs = Vec::new();
+    for s in ["published", "draft", "hidden"] {
+        match st.count("post", &[("board".into(), is(id)), ("state".into(), is(s))]) {
+            Ok(c) => tabs.push((s, c)),
+            Err(e) => return failure(&e),
+        }
+    }
+    let total = match (tag.is_empty() && author.is_empty(), tabs.iter().find(|(s, _)| *s == state)) {
+        (true, Some((_, c))) => *c,
+        _ => match st.count("post", &filter) {
+            Ok(n) => n,
+            Err(e) => return failure(&e),
+        },
     };
     let pages = total.div_ceil(PAGE).max(1);
     let n = value(&qs, "page").parse::<usize>().unwrap_or(1).clamp(1, pages);
@@ -395,8 +406,7 @@ fn show_board(st: &Store, id: &str, q: &str) -> Response {
         esc(text(&b.fields, "name")),
         esc(text(&b.fields, "about"))
     );
-    for s in ["published", "draft", "hidden"] {
-        let c = st.count("post", &[("board".into(), is(id)), ("state".into(), is(s))]).unwrap_or(0);
+    for (s, c) in tabs {
         let label = format!("{s} ({c})");
         h += &if s == state {
             format!("<b>{label}</b>")
