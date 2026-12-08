@@ -543,7 +543,7 @@ store.migrate()?;
 | 7 | `migrate` | 단계마다 중단 후 재개 테스트 |
 | 8 | CLI(JSON 출력)와 MCP 서버(§8.1) | 모든 동작을 두 얼굴로 실행하는 시험 |
 
-**상태 (2026-12-07):** 1~8단계를 구현했다. 시험은 `crates/flowmark/tests/`에 있다: `schema`, `codec`, `keys`, `store`, `index`, `check`, `migrate`, `faces`. 실제 데이터 11,325개의 왕복과 두 예제의 스키마는 `--ignored` 선택 시험이다. 확인한 범위는 다음과 같다.
+**상태 (2026-12-07):** 1~8단계를 구현했다. 시험은 `crates/flowmark/tests/`에 있다: `schema`, `codec`, `keys`, `store`, `index`, `check`, `migrate`, `faces`. 실제 데이터 11,325개의 왕복, 두 예제의 스키마, 그리고 두 예제 사본의 `check` 보고가 참조 구현 `tools/check_store.py`와 같은지(레코드 수, 엔티티와 필드별 끊긴 참조 수, 그 밖의 문제 없음)는 `--ignored` 선택 시험이다. 마지막 것은 python3가 있어야 한다. 확인한 범위는 다음과 같다.
 
 - macOS(aarch64)에서 모든 시험이 통과했다.
 - Linux(x86_64-unknown-linux-gnu)와 Windows(x86_64-pc-windows-msvc)는 `cargo clippy --all-targets -D warnings`로 타입 검사만 통과했다. 실행 시험은 `.github/workflows/ci.yml`의 세 플랫폼 CI가 한다. 아직 원격 저장소가 없어서 돌려 보지 않았다.
