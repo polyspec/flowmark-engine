@@ -1,7 +1,7 @@
 //! The board's pages, called directly on a store in a temporary folder: write, list, read, edit, delete, and the
 //! refusals a person sees.
 
-use board::{Response, SCHEMA, handle};
+use board::{Response, SCHEMA, handle, seed};
 use flowmark::Store;
 
 fn store() -> (tempfile::TempDir, Store) {
@@ -33,7 +33,7 @@ fn write_read_and_list() {
     let at = write(&st, "<b>hello</b> & bye");
     let key = at.strip_prefix("/posts/").unwrap();
     // the post is one markdown file, its title the heading and its body the text under it
-    let rel = format!("posts/{}/{}/{key}.md", &key[0..4], &key[4..6]);
+    let rel = format!("posts/{}/{}/{}/{key}.md", &key[0..6], &key[6..8], &key[9..15]);
     let file = std::fs::read_to_string(dir.path().join(rel)).unwrap();
     assert!(file.contains("# <b>hello</b> & bye\n"), "{file}");
     assert!(file.contains("line one\nline two"), "{file}");
@@ -101,7 +101,7 @@ fn edit_and_a_conflicting_edit() {
 
     // a hand edit of the file is a change like any other
     let key = at.strip_prefix("/posts/").unwrap();
-    let path = dir.path().join(format!("posts/{}/{}/{key}.md", &key[0..4], &key[4..6]));
+    let path = dir.path().join(format!("posts/{}/{}/{}/{key}.md", &key[0..6], &key[6..8], &key[9..15]));
     let text = std::fs::read_to_string(&path).unwrap().replace("line two", "line 2");
     std::fs::write(&path, text).unwrap();
     let mut f = vec![("title", "fourth"), ("author", "kim"), ("body", "line one\nline two")];
@@ -148,4 +148,34 @@ fn the_readme_shows_what_the_board_does() {
     assert_eq!(flowmark::record::emit(post, &fields), file);
     assert!(flowmark::value::validate(&schema, post, &fields).is_empty());
     assert!(flowmark::key::is_timekey("20261208-172527-cgnmz9"));
+}
+
+/// Posts written one after another, faster than one a second, list newest first in the order they were written,
+/// and every page of the board shows them so; the store checks clean.
+#[test]
+fn a_burst_of_posts_lists_in_order() {
+    let (_dir, st) = store();
+    let n = 2500;
+    assert_eq!(seed(&st, n).unwrap(), 1);
+    let mut titles = Vec::new();
+    let mut page = 1;
+    loop {
+        let r = get(&st, &format!("/posts?page={page}"));
+        let html = &r.html;
+        titles.extend(html.match_indices(">Post ").map(|(i, _)| {
+            let rest = &html[i + 6..];
+            rest[..rest.find('<').unwrap()].parse::<usize>().unwrap()
+        }));
+        if !html.contains(">Older<") {
+            break;
+        }
+        page += 1;
+    }
+    assert_eq!(page, n.div_ceil(20));
+    assert_eq!(titles, (1..=n).rev().collect::<Vec<_>>());
+    let report = st.check().unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems.first());
+    // a second seed goes on from the next number
+    assert_eq!(seed(&st, 1).unwrap(), n + 1);
+    assert!(get(&st, "/posts").html.contains(&format!(">Post {}<", n + 1)));
 }

@@ -1,6 +1,7 @@
-//! The board's HTTP server: `board <store folder> [--addr 127.0.0.1:8000]`.
+//! The board's HTTP server: `board <store folder> [--addr 127.0.0.1:8000] [--seed n]`.
 //!
-//! A folder without `index.md` gets the board's schema. The server watches the store, so a post written or edited
+//! A folder without `index.md` gets the board's schema. `--seed n` first writes `n` numbered posts one after another
+//! (see `board::seed`). The server watches the store, so a post written or edited
 //! by hand in its file shows on the next request. It waits on its socket for each request.
 
 use std::io::Read;
@@ -16,11 +17,15 @@ const LIMIT: u64 = 1 << 20;
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
-    let (mut root, mut addr) = (None, "127.0.0.1:8000".to_string());
+    let (mut root, mut addr, mut seed) = (None, "127.0.0.1:8000".to_string(), 0);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--addr" => match args.next() {
                 Some(v) => addr = v,
+                None => return usage(),
+            },
+            "--seed" => match args.next().and_then(|v| v.parse().ok()) {
+                Some(n) => seed = n,
                 None => return usage(),
             },
             _ if root.is_none() && !a.starts_with('-') => root = Some(PathBuf::from(a)),
@@ -28,7 +33,7 @@ fn main() -> ExitCode {
         }
     }
     let Some(root) = root else { return usage() };
-    match run(root, &addr) {
+    match run(root, &addr, seed) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("board: {e}");
@@ -38,18 +43,24 @@ fn main() -> ExitCode {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: board <store folder> [--addr 127.0.0.1:8000]");
+    eprintln!("usage: board <store folder> [--addr 127.0.0.1:8000] [--seed n]");
     ExitCode::from(2)
 }
 
-fn run(root: PathBuf, addr: &str) -> Result<(), Box<dyn std::error::Error>> {
+fn run(root: PathBuf, addr: &str, seed: usize) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&root)?;
     let index = root.join("index.md");
     if !index.exists() {
         std::fs::write(&index, board::SCHEMA)?;
     }
     let root = std::fs::canonicalize(&root)?;
-    Store::open(&root).map_err(|e| e.to_json().to_string())?;
+    let st = Store::open(&root).map_err(|e| e.to_json().to_string())?;
+    if seed > 0 {
+        let t = std::time::Instant::now();
+        let from = board::seed(&st, seed).map_err(|e| e.to_json().to_string())?;
+        eprintln!("board: wrote Post {from} to Post {} in {:.1?}", from + seed - 1, t.elapsed());
+    }
+    drop(st);
     let watch = Watch::start(&root).map_err(|e| e.to_json().to_string())?;
     let server = Server::http(addr).map_err(|e| e.to_string())?;
     eprintln!("board: {} on http://{addr}/", root.display());

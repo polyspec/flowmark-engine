@@ -197,7 +197,7 @@ fn show(st: &Store, key: &str, error: Option<String>) -> Response {
     }
     h += &format!(
         "<h1>{}</h1>\n<p class=\"meta\">{} · {}</p>\n<div class=\"body\">{}</div>\n<p><a href=\"/posts/{k}/edit\">Edit</a></p>\n\
-         <form class=\"inline\" method=\"post\" action=\"/posts/{k}/delete\">\n",
+         <form class=\"inline\" method=\"post\" action=\"/posts/{k}/delete\" onsubmit=\"return confirm(&#39;Delete this post?&#39;)\">\n",
         esc(text(f, "title")),
         esc(text(f, "author")),
         esc(&written(key)),
@@ -299,6 +299,20 @@ fn delete(st: &Store, key: &str, body: &str) -> Response {
         }
         Err(e) => failure(&e),
     }
+}
+
+/// Write `n` posts one after another through the engine, titled `Post 1` to `Post n` from the next number on, so
+/// that the list can be checked: newest first, it reads `Post n` down to `Post 1`. Returns the first number written.
+pub fn seed(st: &Store, n: usize) -> flowmark::Result<usize> {
+    let from = st.list("post", &Query { limit: usize::MAX, ..Default::default() })?.items.len() + 1;
+    for i in from..from + n {
+        let mut f = Fields::new();
+        f.insert("title".into(), Value::Str(format!("Post {i}")));
+        f.insert("author".into(), Value::Str("seed".into()));
+        f.insert("body".into(), Value::Str(format!("Post {i}, written after post {}.", i - 1)));
+        st.insert("post", None, f)?;
+    }
+    Ok(from)
 }
 
 /// One request: its method, its URL (path and query) and its form body.

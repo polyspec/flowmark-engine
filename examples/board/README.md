@@ -15,7 +15,7 @@ A folder without `index.md` gets the board's schema, [index.md](index.md):
 ```mermaid
 erDiagram
     post {
-        %% file posts/{id:0..4}/{id:4..6}/{id}.md
+        %% file posts/{id:0..6}/{id:6..8}/{id:9..15}/{id}.md
         timekey id PK
         text author
         text title "heading"
@@ -23,7 +23,7 @@ erDiagram
     }
 ```
 
-A post written on 8 December 2026 is `posts/2026/12/20261208-172527-cgnmz9.md`:
+A post written on 8 December 2026 at 17:25:27 UTC is `posts/202612/08/172527/20261208-172527-cgnmz9.md`:
 
 ```markdown
 ---
