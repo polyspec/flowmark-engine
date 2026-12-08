@@ -3,6 +3,11 @@
 Each release is a tag `vX.Y.Z` equal to the workspace version; its notes are its section here, followed by the
 board's timings on each platform (see README, CI and releases).
 
+## Unreleased
+
+- `count` without a filter answers by the index's length instead of a pass over it.
+- A test pages and counts an index of 20,000 records against one pass over its entries.
+
 ## 0.0.1
 
 The first release.
