@@ -795,7 +795,8 @@ fn check(st: &Store) -> Response {
     };
     let head = match r.head {
         Head::Compared => {
-            "each post's state was compared with its state at git HEAD: every change follows the state diagram"
+            "each post's state was compared with its state at git HEAD; a change the state diagram does not allow is \
+             listed below as unreachable_state"
         }
         Head::NotGit => "skipped: the store is not in a git work tree, so there is no earlier state to compare with",
         Head::NoHead => "skipped: the git work tree has no commit yet",

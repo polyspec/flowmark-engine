@@ -173,7 +173,7 @@ fn handle(root: &std::path::Path, watch: &Watch, req: &Json) -> Option<Json> {
             }
             let args = req["params"].get("arguments").cloned().unwrap_or(json!({}));
             // the schema is read again for each call, so a changed index.md is seen; the index is the watch's
-            let out = Store::open_watched(root, watch.cache.clone()).and_then(|s| api::call(&s, name, &args));
+            let out = Store::open_request(root, watch.cache.clone()).and_then(|s| api::call(&s, name, &args));
             let (body, is_error) = match out {
                 Ok(j) => (j, false),
                 Err(e) => (json!({ "error": e.to_json() }), true),

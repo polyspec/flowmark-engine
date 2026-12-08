@@ -126,7 +126,7 @@ impl Sidecar {
         let dir = self.surfaces.get(&surface.to_string()).ok_or_else(|| arg("store", "not_open"))?;
         let mut args: Map<String, Json> = body.as_object().cloned().unwrap_or_default();
         args.remove("operation");
-        let s = Store::open_watched(dir, self.stores[dir].watch.cache.clone())?;
+        let s = Store::open_request(dir, self.stores[dir].watch.cache.clone())?;
         api::call(&s, op, &Json::Object(args))
     }
 

@@ -29,7 +29,9 @@ pub struct Store {
     /// check of one write sees one moment. Engine writers wait for the lock; a hand edit after that moment is as
     /// late for the write as one after its last check.
     held: Mutex<Option<HashMap<String, EntityIndex>>>,
-    /// A watched store has caught up since its last write: its reads see at least that moment (§10).
+    /// A store for one request (`open_request`): its reads catch up once, then again after each of its writes.
+    once: bool,
+    /// A store for one request has caught up since its last write.
     synced: AtomicBool,
 }
 
@@ -132,14 +134,26 @@ impl Store {
             schema_text: text,
             cache: None,
             held: Mutex::new(None),
+            once: false,
             synced: AtomicBool::new(false),
         })
     }
 
-    /// Open the store with the in-memory index of a watch (§10).
+    /// Open the store with the in-memory index of a watch (§10). Each read catches up first (`Cache::sync`), so
+    /// it sees every change made before it, by hand too, however long the store value lives.
     pub fn open_watched(root: impl AsRef<Path>, cache: Arc<Cache>) -> Result<Store> {
         let mut s = Store::open(root)?;
         s.cache = Some(cache);
+        Ok(s)
+    }
+
+    /// `open_watched` for one request: its first read catches up and so does the first read after each of its
+    /// writes; the reads between do not wait again. Each sees every change made before the request's first read,
+    /// and its own writes. A server opens one for each request it answers (§10): a request is one moment's
+    /// question, and its reads cost one wait for a notification, not one each.
+    pub fn open_request(root: impl AsRef<Path>, cache: Arc<Cache>) -> Result<Store> {
+        let mut s = Store::open_watched(root, cache)?;
+        s.once = true;
         Ok(s)
     }
 
@@ -192,13 +206,12 @@ impl Store {
     }
 
     /// Bring a watched store's cache up to now (`Cache::sync`), so that a read sees every change made before it,
-    /// by hand too: an agent that edits a file and then lists sees its edit. A store value catches up at its first
-    /// read and again after each of its writes, so its reads see every change made before its first one, and only
-    /// that first read waits for a notification; a long-lived caller opens a store for each request, as the MCP server does. Nothing for
-    /// a store without a watch, whose reads stat the files.
+    /// by hand too: an agent that edits a file and then lists sees its edit. A store for one request
+    /// (`open_request`) does it once, and again after each of its writes. Nothing for a store without a watch,
+    /// whose reads stat the files.
     pub(crate) fn caught_up(&self) -> Result<()> {
         match self.cache.as_deref() {
-            Some(c) if !self.synced.load(AtomicOrdering::SeqCst) => {
+            Some(c) if !(self.once && self.synced.load(AtomicOrdering::SeqCst)) => {
                 c.sync(&self.root)?;
                 self.synced.store(true, AtomicOrdering::SeqCst);
                 Ok(())

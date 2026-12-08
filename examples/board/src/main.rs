@@ -65,7 +65,7 @@ fn run(root: PathBuf, addr: &str, seed: usize) -> Result<(), Box<dyn std::error:
     drop(st);
     // every entity's index is read before the server takes a request, so the first request does not pay for it
     let t = std::time::Instant::now();
-    let st = Store::open_watched(&root, watch.cache.clone()).map_err(|e| e.to_json().to_string())?;
+    let st = Store::open_request(&root, watch.cache.clone()).map_err(|e| e.to_json().to_string())?;
     let mut records = 0;
     for e in &st.schema.entities {
         records += st.count(&e.name, &[]).map_err(|e| e.to_json().to_string())?;
@@ -82,7 +82,7 @@ fn run(root: PathBuf, addr: &str, seed: usize) -> Result<(), Box<dyn std::error:
         }
         let method = req.method().as_str().to_string();
         // the schema is read again for each request, so an edited index.md is seen; the index is the watch's
-        let out = match Store::open_watched(&root, watch.cache.clone()) {
+        let out = match Store::open_request(&root, watch.cache.clone()) {
             Ok(st) => board::handle(&st, &method, req.url(), &body),
             Err(e) => board::Response { status: 500, location: None, html: board::esc(&e.to_json().to_string()) },
         };

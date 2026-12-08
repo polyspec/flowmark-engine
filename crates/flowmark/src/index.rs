@@ -519,7 +519,12 @@ struct Dirty {
     all: bool,
     /// How many times `all` was taken: an entity read before the latest one checks its files again.
     epoch: u64,
-    paths: HashSet<PathBuf>,
+    /// The folders of the entities the cache holds: a notification outside them is no change of a held index (an
+    /// entity read later starts from a full read), so it is not kept.
+    folders: Vec<String>,
+    /// The notified paths under those folders, relative to the root with `/` and the folder spelt as the schema
+    /// spells it, each with whether a folder there must be walked (`Note::settle`).
+    paths: HashMap<String, bool>,
     /// The cookies of `Cache::sync` whose notification has come.
     cookies: HashSet<PathBuf>,
 }
@@ -532,9 +537,22 @@ struct Slot {
     ix: Option<EntityIndex>,
 }
 
+/// One notified path, and whether a folder at it is to be walked: true unless the notification says only that an
+/// existing folder's content changed (Windows reports a folder whose entries changed as modified; each entry that
+/// changed has a notification of its own). A folder made, moved or removed is walked, as are the kinds a stream
+/// does not name.
+#[derive(Debug, Clone)]
+pub struct Note {
+    pub path: PathBuf,
+    pub settle: bool,
+}
+
 /// The in-memory index of a long-lived process, kept current by the OS's change notifications.
 #[derive(Debug, Default)]
 pub struct Cache {
+    root: PathBuf,
+    /// The file system folds case: a notification may spell a name as the disk does, not as the schema does.
+    fold: bool,
     entities: Mutex<HashMap<String, Arc<Mutex<Slot>>>>,
     dirty: Mutex<Dirty>,
     /// Signalled by every notification, for a caller that waits for one.
@@ -545,29 +563,64 @@ pub struct Cache {
 /// The folder of the cookies of `Cache::sync`.
 const COOKIES: &str = "cookies";
 
+/// `a` and `b` name the same entry: equal, or equal but for ASCII case where the file system folds case.
+fn same_name(a: &str, b: &str, fold: bool) -> bool {
+    a == b || (fold && a.eq_ignore_ascii_case(b))
+}
+
 impl Cache {
-    fn note(&self, paths: impl IntoIterator<Item = PathBuf>, rescan: bool, cookies: Vec<PathBuf>) {
+    /// The cache of a watch of the store at `root` (canonical).
+    fn new(root: &Path) -> Cache {
+        // `.flowmark` exists (the watch made it), so its name in upper case finds it only where case folds
+        let fold = root.join(STATE_DIR.to_ascii_uppercase()).exists();
+        Cache { root: root.to_path_buf(), fold, ..Default::default() }
+    }
+
+    /// `p` relative to the root with `/`, its folder spelt as the held entity's, when it is under a held entity's
+    /// folder.
+    fn held_rel(&self, folders: &[String], p: &Path) -> Option<String> {
+        let mut parts = p.components();
+        for r in self.root.components() {
+            let c = parts.next()?;
+            if !same_name(&c.as_os_str().to_string_lossy(), &r.as_os_str().to_string_lossy(), self.fold) {
+                return None;
+            }
+        }
+        let mut rel: Vec<String> = parts.map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+        let first = rel.first()?;
+        let folder = folders.iter().find(|f| same_name(first, f, self.fold))?;
+        rel[0] = folder.clone();
+        Some(rel.join("/"))
+    }
+
+    fn note(&self, notes: Vec<Note>, rescan: bool, cookies: Vec<PathBuf>) {
         let mut d = self.dirty.lock().unwrap_or_else(|p| p.into_inner());
         d.all |= rescan;
-        d.paths.extend(paths);
+        for n in notes {
+            if let Some(rel) = self.held_rel(&d.folders, &n.path) {
+                *d.paths.entry(rel).or_default() |= n.settle;
+            }
+        }
         d.cookies.extend(cookies);
         self.noted.notify_all();
     }
 
-    /// Block until a notification has named `path` (or said events were lost). The notification wakes the waiter;
-    /// `limit` is only the verdict for a notification that never comes, for a test that must end.
+    /// Block until a notification has named `path`, under the folder of an entity the cache holds (or said events
+    /// were lost). The notification wakes the waiter; `limit` is only the verdict for a notification that never
+    /// comes, for a test that must end.
     pub fn wait_for(&self, path: &Path, limit: std::time::Duration) -> bool {
         let d = self.dirty.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(rel) = self.held_rel(&d.folders, path) else { return false };
         let (d, _) = self
             .noted
-            .wait_timeout_while(d, limit, |d| !d.all && !d.paths.iter().any(|p| p == path))
+            .wait_timeout_while(d, limit, |d| !d.all && !d.paths.contains_key(&rel))
             .unwrap_or_else(|p| p.into_inner());
-        d.all || d.paths.iter().any(|p| p == path)
+        d.all || d.paths.contains_key(&rel)
     }
 
     /// Say that events were lost, as the OS does on an overflow: the next read scans everything again.
     pub fn lost_events(&self) {
-        self.note([], true, Vec::new());
+        self.note(Vec::new(), true, Vec::new());
     }
 
     /// Make every change made before this call known to the cache: write a cookie file and wait for its
@@ -594,37 +647,33 @@ impl Cache {
         let slot = self.entities.lock().unwrap_or_else(|p| p.into_inner()).entry(e.name.clone()).or_default().clone();
         let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
         // the entity's notified paths are taken under its lock: a later caller finds them applied, not in flight
-        let folder = root.join(e.file.folder());
+        let folder = e.file.folder();
         let (epoch, paths) = {
             let mut d = self.dirty.lock().unwrap_or_else(|p| p.into_inner());
-            // a folder above the entity's folder (below the root) moved or went: every entity under it is read
-            // again, as after a loss of events
-            let above: Vec<PathBuf> = d
-                .paths
-                .iter()
-                .filter(|p| folder.starts_with(p) && **p != folder && p.as_path() != root)
-                .cloned()
-                .collect();
-            if !above.is_empty() {
-                d.all = true;
-                for p in &above {
-                    d.paths.remove(p);
-                }
+            // held from now: a change after this is kept for the next read, and one before it is in the read below
+            if !d.folders.iter().any(|f| f == folder) {
+                d.folders.push(folder.to_string());
             }
             if d.all {
                 d.all = false;
                 d.epoch += 1;
                 d.paths.clear();
             }
-            let mine: Vec<PathBuf> = d.paths.iter().filter(|p| p.starts_with(&folder)).cloned().collect();
-            for p in &mine {
+            let under = format!("{folder}/");
+            let mine: Vec<(String, bool)> = d
+                .paths
+                .iter()
+                .filter(|(p, _)| *p == folder || p.starts_with(&under))
+                .map(|(p, s)| (p.clone(), *s))
+                .collect();
+            for (p, _) in &mine {
                 d.paths.remove(p);
             }
             (d.epoch, mine)
         };
         let ix = match slot.ix.take().filter(|ix| ix.schema_hash == schema_hash(e)) {
             Some(mut ix) if slot.epoch == epoch => {
-                if update_paths(root, e, &mut ix, &paths)? {
+                if update_paths(root, e, &mut ix, &paths, self.fold)? {
                     ix
                 } else {
                     refresh(root, e, Some(ix))?.0
@@ -651,23 +700,22 @@ impl Cache {
     }
 }
 
-/// Read again the files a notification named. A named folder, or a named path that is gone and may have been one
-/// (a moved or removed folder), is settled by walking it: its records are read and the entries under it that no
-/// file holds any more are taken, so a write that makes a folder or a delete that removes one costs that folder,
-/// not the entity. `false` when a full scan of the entity must settle it: a key that two files hold (which file is
-/// the record then depends on the order of the walk), or a symbolic link under a named folder (the scan reports it).
-fn update_paths(root: &Path, e: &Entity, ix: &mut EntityIndex, paths: &[PathBuf]) -> Result<bool> {
-    for p in paths {
-        let Ok(rel) = p.strip_prefix(root) else { continue };
-        let rel = rel.to_string_lossy().replace('\\', "/");
-        let name = rel.rsplit('/').next().unwrap_or("");
+/// Bring the index up to the notified paths (relative, each with `Note::settle`). A record file is read again, or
+/// its entry taken when it is gone. A folder is walked when it was made, moved or removed (or the path is gone and
+/// may have been one): `refresh_under`. A folder whose content alone changed is left to the notifications of its
+/// entries. `false` when a full scan of the entity must settle it (see `put_file` and `refresh_under`).
+fn update_paths(root: &Path, e: &Entity, ix: &mut EntityIndex, paths: &[(String, bool)], fold: bool) -> Result<bool> {
+    for (rel, settle) in paths {
         if rel.split('/').any(|s| s.starts_with('.')) {
             continue;
         }
+        let name = rel.rsplit('/').next().unwrap_or("");
+        let p = root.join(rel);
         let settled = match name.strip_suffix(".md").filter(|_| name != "index.md") {
-            Some(key) => put_file(root, e, ix, key, &rel)?,
-            None if p.is_dir() || !p.exists() => update_folder(root, e, ix, &rel)?,
+            Some(key) => put_file(root, e, ix, key, rel, fold)?,
             // a file that is not a record
+            None if p.is_file() => true,
+            None if *settle || !p.exists() => refresh_under(root, e, ix, rel)?,
             None => true,
         };
         if !settled {
@@ -678,9 +726,15 @@ fn update_paths(root: &Path, e: &Entity, ix: &mut EntityIndex, paths: &[PathBuf]
 }
 
 /// Read the record file `rel` of `key` again, or take its entry when the file is gone. `false` when two files
-/// hold the key: another path of it is in the index and its file is still there.
-fn put_file(root: &Path, e: &Entity, ix: &mut EntityIndex, key: &str, rel: &str) -> Result<bool> {
+/// hold the key (another path of it is in the index and its file is still there), or, where case folds, when the
+/// key equals another indexed key but for case: the name the notification spells may be an old spelling that the
+/// file system still opens, and only a walk reads names as the disk holds them.
+fn put_file(root: &Path, e: &Entity, ix: &mut EntityIndex, key: &str, rel: &str, fold: bool) -> Result<bool> {
     if ix.duplicates.iter().any(|(k, _)| k == key) {
+        return Ok(false);
+    }
+    let folded = ix.lookup.folded.get(&key.to_ascii_lowercase()).copied().unwrap_or(0);
+    if fold && folded > usize::from(ix.entries.contains_key(key)) {
         return Ok(false);
     }
     match read_entry(root, e, rel)? {
@@ -700,42 +754,49 @@ fn put_file(root: &Path, e: &Entity, ix: &mut EntityIndex, key: &str, rel: &str)
     Ok(true)
 }
 
-/// Settle the folder `rel` (gone or there) by walking it: its records are read, and the entries under it that no
-/// file of it holds are taken.
-fn update_folder(root: &Path, e: &Entity, ix: &mut EntityIndex, rel: &str) -> Result<bool> {
-    let w = fsio::walk(root, rel)?;
-    if !w.symlinks.is_empty() {
+/// `refresh` of the folder `rel` alone (gone or there): its files by stat and the racy rule, reading only those
+/// that changed, came or that the rule doubts; the entries under it that no file of it holds are taken. `false`
+/// when a full scan of the entity must settle it: a symbolic link under it (the scan reports it), or a key that two
+/// files hold.
+fn refresh_under(root: &Path, e: &Entity, ix: &mut EntityIndex, rel: &str) -> Result<bool> {
+    let (found, symlinks) = fsio::walk_stat(root, rel)?;
+    if !symlinks.is_empty() {
         return Ok(false);
     }
+    let keys: HashSet<&str> = found.iter().map(|f| f.key.as_str()).collect();
+    if keys.len() != found.len() || found.iter().any(|f| ix.duplicates.iter().any(|(k, _)| *k == f.key)) {
+        return Ok(false);
+    }
+    let old_scanned = ix.scanned_ns;
+    let settled = |f: &fsio::Found| match (ix.entries.get(&f.key), f.stat) {
+        (Some(x), Some((size, mtime))) => {
+            x.path == f.rel && x.size == size && x.mtime_ns == mtime && mtime < old_scanned
+        }
+        _ => false,
+    };
+    let todo: Vec<&fsio::Found> = found.iter().filter(|f| !settled(f)).collect();
+    let read = fsio::par_map(&todo, |f| read_entry(root, e, &f.rel));
     let under = format!("{rel}/");
-    let found: HashSet<&str> = w.records.iter().map(|(_, k)| k.as_str()).collect();
-    if found.len() != w.records.len() {
-        return Ok(false);
-    }
     let gone: Vec<String> = ix
         .entries
         .iter()
-        .filter(|(k, x)| x.path.starts_with(&under) && !found.contains(k.as_str()))
+        .filter(|(k, x)| x.path.starts_with(&under) && !keys.contains(k.as_str()))
         .map(|(k, _)| k.clone())
         .collect();
     for k in gone {
         ix.take(e, &k);
     }
-    let read = fsio::par_map(&w.records, |(r, _)| read_entry(root, e, r));
-    for ((r, key), entry) in w.records.iter().zip(read) {
-        if ix.duplicates.iter().any(|(k, _)| k == key) {
-            return Ok(false);
-        }
+    for (f, entry) in todo.into_iter().zip(read) {
         match entry? {
             Some(entry) => {
-                if ix.entries.get(key).is_some_and(|x| x.path != *r && root.join(&x.path).exists()) {
+                if ix.entries.get(&f.key).is_some_and(|x| x.path != f.rel && root.join(&x.path).exists()) {
                     return Ok(false);
                 }
-                ix.put(e, key.clone(), entry);
+                ix.put(e, f.key.clone(), entry);
             }
             None => {
-                if ix.entries.get(key).is_some_and(|x| x.path == *r) {
-                    ix.take(e, key);
+                if ix.entries.get(&f.key).is_some_and(|x| x.path == f.rel) {
+                    ix.take(e, &f.key);
                 }
             }
         }
@@ -762,13 +823,17 @@ impl Watch {
     /// `.flowmark/`, and whether events were lost (then every record may have changed).
     pub fn start_with(root: &Path, listener: Option<Listener>) -> Result<Watch> {
         use notify::Watcher;
-        let cache = Arc::new(Cache::default());
-        let c = Arc::clone(&cache);
         let state = root.join(STATE_DIR);
+        fs::create_dir_all(&state).map_err(|err| Error::io(&state, "create_dir", err))?;
+        let cache = Arc::new(Cache::new(root));
+        let c = Arc::clone(&cache);
         let cookies = state.join(COOKIES);
         let mut watcher = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| match ev {
             Ok(ev) => {
+                use notify::EventKind::Modify;
+                use notify::event::ModifyKind::{Any, Data, Metadata};
                 let rescan = ev.need_rescan();
+                let settle = !matches!(ev.kind, Modify(Any | Data(_) | Metadata(_)));
                 let (mine, paths): (Vec<PathBuf>, Vec<PathBuf>) = ev
                     .paths
                     .into_iter()
@@ -776,7 +841,8 @@ impl Watch {
                     .partition(|p| p.starts_with(&cookies));
                 let told = (rescan || !paths.is_empty()).then(|| paths.clone());
                 if rescan || !paths.is_empty() || !mine.is_empty() {
-                    c.note(paths, rescan, mine);
+                    let notes = paths.into_iter().map(|path| Note { path, settle }).collect();
+                    c.note(notes, rescan, mine);
                 }
                 if let (Some(l), Some(paths)) = (&listener, told) {
                     l(paths, rescan);
@@ -784,7 +850,7 @@ impl Watch {
             }
             // an error of the notification stream means events may be lost: read everything again
             Err(_) => {
-                c.note([], true, Vec::new());
+                c.note(Vec::new(), true, Vec::new());
                 if let Some(l) = &listener {
                     l(Vec::new(), true);
                 }
