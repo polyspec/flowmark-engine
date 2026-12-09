@@ -60,3 +60,5 @@ cargo test -- --ignored # private/의 실제 데이터 사본이 있을 때의 �
 - 릴리스는 0.0.1부터 패치 릴리스를 차례로 쌓는다. 릴리스는 `Cargo.toml`의 워크스페이스 버전과 같은 태그 `vX.Y.Z`이고,
   `CHANGELOG.md`에 그 절이 있어야 한다. 태그가 CI를 돌리고, 모든 작업이 통과하면 각 플랫폼의 `flowmark`,
   `flowmark-sidecar` 실행 파일을 GitHub 릴리스로 내고, 노트는 변경 기록의 그 절과 시간표다.
+- 자기 실행에서 릴리스하지 못한 태그(지정한 runner가 없어진 경우)는 `gh workflow run ci.yml -f tag=vX.Y.Z`로 릴리스한다.
+  모든 작업이 그 태그의 커밋에서 돌고, 릴리스는 `main`의 워크플로대로 만든다. 태그는 옮기지도 다시 올리지도 않는다.

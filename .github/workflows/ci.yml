@@ -9,9 +9,20 @@ on:
   pull_request:
   push:
     tags: ["v*"]
+  # release a tag already pushed, whose own run could not release (0.0.1 and 0.0.2 named the retired macos-13):
+  # every job runs on the tag's commit, and the release is built as this file says; the tag does not move
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "a tag vX.Y.Z already pushed"
+        required: true
 
 permissions:
   contents: read
+
+env:
+  # the tag a release is made of: the pushed tag, or the one a dispatch names
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   test:
@@ -25,6 +36,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       # rustup reads rust-toolchain.toml and installs the pinned toolchain on first use
       - run: rustup component add rustfmt clippy
       - run: cargo fmt --check
@@ -41,6 +54,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - run: cargo build --release --locked -p board --bin board-bench
       - name: run
         shell: bash
@@ -57,6 +72,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - run: python3 -I tests/test_schema.py
 
   # every schema in the repository parses in mermaid, so that it renders where markdown is read
@@ -64,6 +81,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -75,7 +94,7 @@ jobs:
         run: git ls-files '*.md' | xargs grep -l '^```mermaid' | xargs node tests/mermaid/schemas.mjs
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
     needs: [test, bench, reference, mermaid]
     strategy:
       fail-fast: true
@@ -91,18 +110,20 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - name: the tag is the workspace version
         shell: bash
         run: |
           v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, workspace version $v"; exit 1; }
+          test "v$v" = "$TAG" || { echo "tag $TAG, workspace version $v"; exit 1; }
       - run: cargo build --release --locked -p flowmark --bins
       - name: name the binaries by platform
         shell: bash
         run: |
           mkdir dist
           for b in flowmark flowmark-sidecar; do
-            cp "target/release/$b${{ matrix.ext }}" "dist/$b-$GITHUB_REF_NAME-${{ matrix.target }}${{ matrix.ext }}"
+            cp "target/release/$b${{ matrix.ext }}" "dist/$b-$TAG-${{ matrix.target }}${{ matrix.ext }}"
           done
       - uses: actions/setup-node@v4
         with:
@@ -112,7 +133,7 @@ jobs:
       - name: pack the sidecar for the soksak registry
         shell: bash
         run: |
-          v="${GITHUB_REF_NAME#v}"
+          v="${TAG#v}"
           node -e '
             const fs = require("fs"), [v, ext] = process.argv.slice(1), exe = "target/release/flowmark-sidecar" + ext;
             const edit = (f, g) => { const j = JSON.parse(fs.readFileSync(f, "utf8")); g(j); fs.writeFileSync(f, JSON.stringify(j, null, 2) + "\n"); };
@@ -144,12 +165,13 @@ jobs:
           path: bench
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.tag || github.ref }}
           path: src
       # the release's notes: its section of CHANGELOG.md, then each platform's timings
       - name: notes
         shell: bash
         run: |
-          v="${GITHUB_REF_NAME#v}"
+          v="${TAG#v}"
           awk -v h="## $v" '$0==h{on=1;next} /^## /{on=0} on' src/CHANGELOG.md > notes.md
           test -s notes.md || { echo "CHANGELOG.md has no section ## $v"; exit 1; }
           for f in bench/*.md; do echo; cat "$f"; done >> notes.md
@@ -157,4 +179,4 @@ jobs:
       - run: cd dist && sha256sum * | tee SHA256SUMS
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes-file notes.md
+        run: gh release create "$TAG" dist/* --verify-tag --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file notes.md
