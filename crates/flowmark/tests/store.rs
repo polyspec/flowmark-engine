@@ -477,3 +477,100 @@ fn a_large_index_pages_and_counts_as_one_pass() {
         }
     }
 }
+
+/// A filtered read visits only the records the index's values name: count, count by a field and pages, under
+/// every kind of predicate and their mixes, equal a check of every record, before and after writes change values.
+#[test]
+fn filtered_reads_by_the_value_index_equal_a_full_check() {
+    use flowmark::Query;
+    let (dir, st) = store();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    fs::create_dir_all(root.join("tasks")).unwrap();
+    let watch = flowmark::index::Watch::start(&root).unwrap();
+    let st2 = Store::open_watched(&root, watch.cache.clone()).unwrap();
+    let states = ["open", "active", "done"];
+    let tagset = ["a", "b", "c"];
+    for i in 0..300usize {
+        let mut f = task(&format!("t{i}"));
+        f.insert("state".into(), s(states[i % 3]));
+        f.insert("rank".into(), s("m"));
+        if i % 3 == 2 {
+            f.insert("evidence".into(), s("yes"));
+        }
+        if i % 4 != 0 {
+            f.insert("points".into(), Value::Int((i % 5) as i64));
+        }
+        if i % 5 == 0 {
+            f.insert("weight".into(), Value::Real((i % 3) as f64));
+        }
+        let tags: Vec<Value> =
+            tagset.iter().enumerate().filter(|(j, _)| (i >> j) & 1 == 1).map(|(_, t)| s(t)).collect();
+        f.insert("tags".into(), Value::List(tags));
+        let task = st.schema.entity("task").unwrap();
+        let key = format!("K{i:03}");
+        fs::write(root.join(task.file.path_of(&key).unwrap()), flowmark::record::emit(task, &f)).unwrap();
+    }
+    watch.cache.sync(&root).unwrap();
+    let filters: Vec<Vec<(String, Pred)>> = vec![
+        vec![("state".into(), Pred::In(vec![s("open")]))],
+        vec![("state".into(), Pred::In(vec![s("open"), s("done")]))],
+        vec![("state".into(), Pred::In(vec![s("nothing")]))],
+        vec![("tags".into(), Pred::Contains(s("b")))],
+        vec![("tags".into(), Pred::Contains(s("a"))), ("state".into(), Pred::In(vec![s("active")]))],
+        vec![("points".into(), Pred::In(vec![Value::Int(2), Value::Int(3)]))],
+        vec![("points".into(), Pred::Missing)],
+        vec![("points".into(), Pred::Range(Some(Value::Int(1)), Some(Value::Int(3))))],
+        vec![("weight".into(), Pred::In(vec![Value::Real(1.0)]))],
+        vec![("state".into(), Pred::In(vec![s("done")])), ("points".into(), Pred::Missing)],
+    ];
+    let check = |round: &str| {
+        let ix = st2.index(st2.schema.entity("task").unwrap()).unwrap();
+        for f in &filters {
+            let want: Vec<&String> = ix
+                .entries
+                .iter()
+                .filter(|(_, x)| {
+                    x.front.as_ref().is_ok_and(|fr| {
+                        f.iter().all(|(n, p)| {
+                            let v = fr.get(n).filter(|v| !matches!(v, Value::List(l) if l.is_empty()));
+                            match p {
+                                Pred::Missing => v.is_none(),
+                                Pred::In(vals) => v.is_some_and(|v| vals.contains(v)),
+                                Pred::Contains(x) => matches!(v, Some(Value::List(l)) if l.contains(x)),
+                                Pred::Range(lo, hi) => matches!(v, Some(Value::Int(n))
+                                    if lo.as_ref().is_none_or(|l| matches!(l, Value::Int(l) if n >= l))
+                                    && hi.as_ref().is_none_or(|h| matches!(h, Value::Int(h) if n <= h))),
+                            }
+                        })
+                    })
+                })
+                .map(|(k, _)| k)
+                .collect();
+            assert_eq!(st2.count("task", f).unwrap(), want.len(), "{round} count {f:?}");
+            let by = st2.count_by("task", f, "state").unwrap();
+            assert_eq!(by.iter().map(|(_, n)| n).sum::<usize>(), want.len(), "{round} count_by {f:?}");
+            for desc in [false, true] {
+                for offset in [0, 7, 40] {
+                    let q = Query { filter: f.clone(), order: Some(("id".into(), desc)), offset, limit: 10 };
+                    let got: Vec<String> = st2.list("task", &q).unwrap().items.into_iter().map(|i| i.key).collect();
+                    let it: Box<dyn Iterator<Item = &&String>> =
+                        if desc { Box::new(want.iter().rev()) } else { Box::new(want.iter()) };
+                    let exp: Vec<String> = it.skip(offset).take(10).map(|k| (*k).clone()).collect();
+                    assert_eq!(got, exp, "{round} list {f:?} {desc} {offset}");
+                }
+            }
+        }
+    };
+    check("first");
+    // writes move records between values, one by hand
+    for i in (0..300).step_by(7) {
+        let mut p = Patch::new();
+        p.insert("points".into(), Some(Value::Int(3)));
+        st2.update("task", &format!("K{i:03}"), &p, &Patch::new()).unwrap();
+    }
+    st2.delete("task", "K001", &Patch::new()).unwrap();
+    let path = root.join("tasks/K004.md");
+    fs::write(&path, read(&root, "tasks/K004.md").replace("state: open", "state: active")).unwrap();
+    watch.cache.sync(&root).unwrap();
+    check("after writes");
+}

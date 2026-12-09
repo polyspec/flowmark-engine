@@ -55,6 +55,9 @@ pub struct Lookup {
     pub ranks: BTreeMap<String, usize>,
     /// key in ASCII lower case → how many keys fold to it.
     pub folded: HashMap<String, usize>,
+    /// frontmatter field → value (as JSON; each item of a list) → the keys that hold it: the records a filter's
+    /// `in` or `contains` can match, so that a filtered read visits those alone.
+    pub values: HashMap<String, HashMap<String, BTreeSet<String>>>,
 }
 
 /// A frontmatter value as it is compared for uniqueness: an empty list is no value.
@@ -100,6 +103,15 @@ impl EntityIndex {
             }
         };
         for f in e.fields.iter().filter(|f| f.place == Place::Front) {
+            match front.get(&f.name) {
+                Some(Value::List(items)) => {
+                    for x in items {
+                        set(&mut self.lookup.values, &f.name, value::to_json(x).to_string());
+                    }
+                }
+                Some(v) => set(&mut self.lookup.values, &f.name, value::to_json(v).to_string()),
+                None => {}
+            }
             if f.unique
                 && let Some(v) = unique_value(front.get(&f.name))
             {

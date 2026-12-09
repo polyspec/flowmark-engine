@@ -2,7 +2,7 @@
 //! the store's write lock (§9); reads take no lock.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -11,7 +11,7 @@ use std::time::SystemTime;
 
 use crate::error::{Error, Referrer, Result};
 use crate::fsio::{self, Lock, STATE_DIR};
-use crate::index::{self, Cache, EntityIndex};
+use crate::index::{self, Cache, EntityIndex, Entry};
 use crate::key;
 use crate::record;
 use crate::schema::{Entity, KeyKind, Part, Place, Schema, Type};
@@ -110,6 +110,60 @@ fn cmp_value(a: &Value, b: &Value) -> Ordering {
 }
 
 /// Absent and the empty list are one thing (§4.1).
+/// The keys, in key order, of the only records that can pass `filter`, from the index's values: those of the
+/// filter's `in` (on a field of one value) or `contains` that names the fewest. Each key still has to pass the
+/// whole filter; a value equal to one the filter names has the same JSON, so no record that passes is left out.
+///
+/// A plan by cost, as a query planner makes one: a candidate costs a lookup in the entries, about twice a step of
+/// a pass over them (measured on 50,000 posts: 6.3 ms by the candidates against 3.7 ms by the pass when every
+/// record is a candidate), so `None`, a pass over every entry, when the candidates are more than half the entries
+/// or no predicate can be looked up.
+fn candidates<'a>(ix: &'a EntityIndex, e: &Entity, filter: &[(String, Pred)]) -> Option<Vec<&'a String>> {
+    let mut best: Option<(usize, Vec<&'a BTreeSet<String>>)> = None;
+    for (name, p) in filter {
+        let list = e.field(name).is_some_and(|f| f.list);
+        let vals: Vec<&Value> = match p {
+            Pred::In(vals) if !list => vals.iter().collect(),
+            Pred::Contains(x) if list => vec![x],
+            _ => continue,
+        };
+        let by = ix.lookup.values.get(name);
+        let sets: Vec<&'a BTreeSet<String>> =
+            vals.iter().filter_map(|v| by.and_then(|m| m.get(&crate::value::to_json(v).to_string()))).collect();
+        let n = sets.iter().map(|s| s.len()).sum();
+        if best.as_ref().is_none_or(|(b, _)| n < *b) {
+            best = Some((n, sets));
+        }
+    }
+    let (n, sets) = best?;
+    if n * 2 > ix.entries.len() {
+        return None;
+    }
+    let mut keys: Vec<&'a String> = sets.into_iter().flatten().collect();
+    if keys.len() > 1 {
+        keys.sort_unstable();
+        keys.dedup();
+    }
+    Some(keys)
+}
+
+/// The entries that pass `filter`, in key order: the candidates alone when there are any, else every entry.
+fn passing<'a>(
+    ix: &'a EntityIndex,
+    e: &Entity,
+    filter: &'a [(String, Pred)],
+) -> Box<dyn DoubleEndedIterator<Item = (&'a String, &'a Entry)> + 'a> {
+    let ok = move |x: &Entry| {
+        filter.is_empty() || x.front.as_ref().is_ok_and(|f| filter.iter().all(|(n, p)| matches(f.get(n), p)))
+    };
+    match candidates(ix, e, filter) {
+        Some(keys) => {
+            Box::new(keys.into_iter().filter_map(move |k| ix.entries.get_key_value(k)).filter(move |(_, x)| ok(x)))
+        }
+        None => Box::new(ix.entries.iter().filter(move |(_, x)| ok(x))),
+    }
+}
+
 fn norm(v: Option<&Value>) -> Option<&Value> {
     v.filter(|v| !matches!(v, Value::List(x) if x.is_empty()))
 }
@@ -718,10 +772,7 @@ impl Store {
             if filter.is_empty() {
                 return ix.entries.len();
             }
-            ix.entries
-                .values()
-                .filter(|x| x.front.as_ref().is_ok_and(|f| filter.iter().all(|(n, p)| matches(f.get(n), p))))
-                .count()
+            passing(ix, e, filter).count()
         })
     }
 
@@ -749,11 +800,8 @@ impl Store {
         }
         self.with_index(e, |ix| {
             let mut groups: HashMap<K, (Option<&Value>, usize)> = HashMap::new();
-            for x in ix.entries.values() {
+            for (_, x) in passing(ix, e, filter) {
                 let front = x.front.as_ref().ok();
-                if !filter.is_empty() && !front.is_some_and(|f| filter.iter().all(|(n, p)| matches(f.get(n), p))) {
-                    continue;
-                }
                 let v = norm(front.and_then(|f| f.get(by)));
                 let k = match v {
                     Some(Value::Str(x)) => K::Str(x),
@@ -818,11 +866,7 @@ impl Store {
             self.walk_keys(e, q.offset, want, desc)?
         } else {
             self.with_index(e, |ix| {
-                let rows = ix
-                    .entries
-                    .iter()
-                    .map(|(k, x)| (k, x.front.as_ref().ok()))
-                    .filter(|(_, f)| q.filter.iter().all(|(name, p)| f.is_some_and(|f| matches(f.get(name), p))));
+                let rows = passing(ix, e, &q.filter).map(|(k, x)| (k, x.front.as_ref().ok()));
                 let page = |rows: &mut dyn Iterator<Item = (&String, Option<&Fields>)>| -> Vec<String> {
                     rows.skip(q.offset).take(want).map(|(k, _)| k.clone()).collect()
                 };
