@@ -31,7 +31,7 @@ erDiagram
         text title "heading"
     }
     notice_comment {
-        %% file notices/{notice}/comments/{id}.md
+        %% file {notice}/comments/{id}.md
         key id PK
         text body "body"
     }

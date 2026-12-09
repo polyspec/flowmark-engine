@@ -57,18 +57,23 @@ fn owned(rel: &str, tpl: &str) -> String {
 
 #[test]
 fn a_record_may_be_placed_under_its_owner() {
-    let s = Schema::from_er(&owned("||--o{", "boards/{board}/notices/{id}.md"), 1).unwrap();
-    let (board, notice) = (s.entity("board").unwrap(), s.entity("notice").unwrap());
-    assert_eq!(notice.file.owner(), Some("board"));
-    assert_eq!(notice.file.path_with("N1", Some("free")).as_deref(), Some("boards/free/notices/N1.md"));
-    assert_eq!(notice.file.path_of("N1"), None, "the owner is needed");
-    assert_eq!(notice.file.owner_dir("free").as_deref(), Some("boards/free"));
+    // a post placed by its time, and its comments beside its file
+    let er = "erDiagram\n    post {\n        %% file posts/{id:0..4}/{id}.md\n        key id PK\n    }\n    comment {\n        %% file {post}/comments/{id}.md\n        key id PK\n    }\n    post ||--o{ comment : post\n";
+    let s = Schema::from_er(er, 1).unwrap();
+    let (post, comment) = (s.entity("post").unwrap(), s.entity("comment").unwrap());
+    assert_eq!(comment.file.owner(), Some("post"));
+    assert_eq!(comment.file.folder(), "posts");
+    assert_eq!(post.file.path_of("2026-a").as_deref(), Some("posts/2026/2026-a.md"));
+    assert_eq!(comment.file.path_with("C1", Some("2026-a")).as_deref(), Some("posts/2026/2026-a/comments/C1.md"));
+    assert_eq!(comment.file.path_of("C1"), None, "the owner is needed");
+    assert_eq!(comment.file.owner_dir("2026-a").as_deref(), Some("posts/2026/2026-a"));
     // each path is one entity's
-    assert_eq!(notice.file.match_path("boards/free/notices/N1.md"), Some(("N1".into(), Some("free".into()))));
-    assert_eq!(board.file.match_path("boards/free/notices/N1.md"), None);
-    assert_eq!(board.file.match_path("boards/free.md"), Some(("free".into(), None)));
-    assert_eq!(notice.file.match_path("boards/free.md"), None);
-    assert_eq!(notice.file.match_path("boards/free/other/N1.md"), None);
+    assert_eq!(comment.file.match_path("posts/2026/2026-a/comments/C1.md"), Some(("C1".into(), Some("2026-a".into()))));
+    assert_eq!(post.file.match_path("posts/2026/2026-a/comments/C1.md"), None);
+    assert_eq!(post.file.match_path("posts/2026/2026-a.md"), Some(("2026-a".into(), None)));
+    assert_eq!(comment.file.match_path("posts/2026/2026-a.md"), None);
+    assert_eq!(comment.file.match_path("posts/2026/2026-a/other/C1.md"), None);
+    assert_eq!(comment.file.match_path("posts/1999/2026-a/comments/C1.md"), None, "not where the post is");
 }
 
 #[test]
@@ -145,9 +150,9 @@ fn rejects_each_er_rule() {
             Rule::Template,
         ),
         (
-            "template with a name that is no reference",
+            "template with a field",
             "erDiagram\n    item {\n        %% file items/{state}/{id}.md\n        key id PK\n    }\n".into(),
-            Rule::Owner,
+            Rule::Template,
         ),
         (
             "template at the root",
@@ -166,16 +171,20 @@ fn rejects_each_er_rule() {
         ),
         ("trailing remark", body("        text a %% x\n", ""), Rule::Syntax),
         ("two entities one folder", other_folder, Rule::FolderShared),
-        ("owner optional", owned("|o--o{", "boards/{board}/notices/{id}.md"), Rule::Owner),
-        ("owner a list", owned("}o--o{", "boards/{board}/notices/{id}.md"), Rule::Owner),
-        ("owner within a segment", owned("||--o{", "boards/b{board}/notices/{id}.md"), Rule::Template),
-        ("owner as the file", owned("||--o{", "boards/{board}.md"), Rule::Template),
-        ("owner twice", owned("||--o{", "boards/{board}/{board}/{id}.md"), Rule::Template),
+        ("owner optional", owned("|o--o{", "{board}/notices/{id}.md"), Rule::Owner),
+        ("owner a list", owned("}o--o{", "{board}/notices/{id}.md"), Rule::Owner),
+        ("owner within a segment", owned("||--o{", "x{board}/notices/{id}.md"), Rule::Template),
+        ("owner not first", owned("||--o{", "boards/{board}/notices/{id}.md"), Rule::Template),
+        ("owner as the file", owned("||--o{", "{board}.md"), Rule::Template),
+        ("owner twice", owned("||--o{", "{board}/{board}/{id}.md"), Rule::Template),
+        (
+            "owner under an owner",
+            format!("{}    top {{\n        %% file tops/{{id}}.md\n        key id PK\n    }}\n    sub {{\n        %% file {{board}}/subs/{{id}}.md\n        key id PK\n    }}\n    board ||--o{{ sub : board\n", owned("||--o{", "{board}/notices/{id}.md")).replace("%% file tops/{id}.md", "%% file tops/{id}.md").replace("    sub {\n        %% file {board}/subs/{id}.md", "    sub {\n        %% file {notice}/subs/{id}.md").replace("board ||--o{ sub : board", "notice ||--o{ sub : notice"),
+            Rule::Owner,
+        ),
         (
             "a path of both entities",
-            owned("||--o{", "boards/{board}.md")
-                .replace("{board}.md", "x/{id}.md")
-                .replace("boards/{id}.md", "boards/x/{id}.md"),
+            format!("{}    other {{\n        %% file boards/{{id}}/x/{{id}}.md\n        key id PK\n    }}\n", owned("||--o{", "{board}/x/{id}.md")),
             Rule::FolderShared,
         ),
         ("entity twice", twice, Rule::EntityTwice),

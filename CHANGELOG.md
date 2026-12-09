@@ -5,8 +5,9 @@ board's timings on each platform (see README, CI and releases).
 
 ## Unreleased
 
-- A record can be placed under its owner: a template token that names a required reference of the entity
-  (`notices/{notice}/comments/{id}.md`) puts the record in its owner's folder. The owner is the path's and is not
+- A record can be placed beside its owner: a template that starts with a required reference of the entity
+  (`{post}/comments/{id}.md`) puts the record in the folder named as its owner's file, `posts/…/{id}/comments/`
+  beside `posts/…/{id}.md`. The owner is the path's and is not
   written in the file; it cannot change; when the owner is renamed by hand, its records' folder follows it, and the
   links to them are written again. Entities may share a folder when no path is both theirs.
 

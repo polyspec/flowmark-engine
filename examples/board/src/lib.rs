@@ -757,7 +757,7 @@ fn delete_post(st: &Store, key: &str, body: &str) -> Response {
 
 // ---- comments ----
 
-/// The entity of a post's comments: a notice's are placed under the notice (`posts/{post}/comments/`), the other
+/// The entity of a post's comments: a notice's are placed beside the notice's file (`posts/…/{post}/comments/`), the other
 /// posts' are kept apart (`comments/…`) and link to their post. The schema declares both.
 pub fn comments_of(st: &Store, post: &str) -> &'static str {
     match st.get("post", post) {

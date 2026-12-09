@@ -394,6 +394,9 @@ impl Store {
                     if dry {
                         return Ok((true, out));
                     }
+                    if let Some(up) = pt.parent() {
+                        fs::create_dir_all(up).map_err(|err| Error::io(up, "create_dir", err))?;
+                    }
                     fs::rename(&pf, &pt).map_err(|err| Error::io(&pf, "rename", err))?;
                     out.push(Relink {
                         entity: x.name.clone(),

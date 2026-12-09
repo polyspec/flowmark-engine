@@ -358,7 +358,7 @@ fn the_readme_shows_what_the_board_does() {
     assert!(flowmark::value::validate(&schema, post, &fields).is_empty());
 }
 
-/// A notice's comments are placed under the notice, `posts/{post}/comments/`; the other posts' comments are kept
+/// A notice's comments are placed beside the notice's file, `posts/…/{post}/comments/`; the other posts' comments are kept
 /// apart and link to their post. Both are declared in the schema.
 #[test]
 fn a_notices_comments_are_under_the_notice() {
@@ -374,7 +374,10 @@ fn a_notices_comments_are_under_the_notice() {
     assert_eq!(r.status, 303, "{}", r.html);
     post(&st, "/comments", &[("post", &p), ("author", "lee"), ("body", "Hello too.")]);
     // the notice's comments: in its folder, the notice not written again; the reply links its parent beside it
-    let under = dir.path().join(format!("posts/{n}/comments"));
+    // beside the notice's file: posts/…/{n}.md and posts/…/{n}/comments/
+    let place = format!("posts/{}/{}/{}/{n}", &n[0..6], &n[6..8], &n[9..15]);
+    assert!(dir.path().join(format!("{place}.md")).is_file());
+    let under = dir.path().join(format!("{place}/comments"));
     let mut names: Vec<String> =
         std::fs::read_dir(&under).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     names.sort();

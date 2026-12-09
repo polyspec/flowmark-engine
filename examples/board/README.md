@@ -39,7 +39,7 @@ erDiagram
         text body "body"
     }
     notice_comment {
-        %% file posts/{post}/comments/{id}.md
+        %% file {post}/comments/{id}.md
         timekey id PK
         text author
         text body "body"

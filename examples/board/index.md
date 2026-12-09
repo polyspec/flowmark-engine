@@ -6,7 +6,7 @@ microsecond. A post belongs to a board, a comment to a post, and a reply to the 
 something points at can be deleted. A post's state moves only along the diagram below, and a published post has a
 body.
 
-The comments of a notice (a post on the board `notice`) are placed under the notice, in `posts/{post}/comments/`:
+The comments of a notice (a post on the board `notice`) are placed under the notice, beside the notice's file (`posts/…/{post}.md` and `posts/…/{post}/comments/`):
 the folder says which notice they answer, and the file does not say it again. The other posts' comments are kept
 apart and link to their post. Posts and comments go under the second they were written in, so a folder holds what the engine writes in a second
 (each write waits for the disk), far below the 3,000 entries a folder should keep under.
@@ -36,7 +36,7 @@ erDiagram
         text body "body"
     }
     notice_comment {
-        %% file posts/{post}/comments/{id}.md
+        %% file {post}/comments/{id}.md
         timekey id PK
         text author
         text body "body"
