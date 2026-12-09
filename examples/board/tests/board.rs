@@ -357,3 +357,44 @@ fn the_readme_shows_what_the_board_does() {
     assert_eq!(flowmark::record::emit(post, &path, &fields), file);
     assert!(flowmark::value::validate(&schema, post, &fields).is_empty());
 }
+
+/// A notice's comments are placed under the notice, `posts/{post}/comments/`; the other posts' comments are kept
+/// apart and link to their post. Both are declared in the schema.
+#[test]
+fn a_notices_comments_are_under_the_notice() {
+    let (dir, st) = store();
+    board(&st, "notice", "Notice");
+    board(&st, "free", "Free");
+    let n = write(&st, "notice", "House rules", "published", "Be kind.");
+    let p = write(&st, "free", "Hello", "published", "Hi.");
+    let r = post(&st, "/comments", &[("post", &n), ("author", "lee"), ("body", "Noted.")]);
+    assert_eq!(r.status, 303, "{}", r.html);
+    let c = r.location.as_deref().unwrap().rsplit("#c-").next().unwrap().to_string();
+    let r = post(&st, "/comments", &[("post", &n), ("parent", &c), ("author", "kim"), ("body", "Thanks.")]);
+    assert_eq!(r.status, 303, "{}", r.html);
+    post(&st, "/comments", &[("post", &p), ("author", "lee"), ("body", "Hello too.")]);
+    // the notice's comments: in its folder, the notice not written again; the reply links its parent beside it
+    let under = dir.path().join(format!("posts/{n}/comments"));
+    let mut names: Vec<String> =
+        std::fs::read_dir(&under).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(std::fs::read_to_string(under.join(format!("{c}.md"))).unwrap(), "---\nauthor: lee\n---\n\nNoted.\n");
+    // the free post's comment is apart, as before
+    assert_eq!(st.count("comment", &[]).unwrap(), 1);
+    assert_eq!(st.count("notice_comment", &[]).unwrap(), 2);
+    // the notice's page shows both, the reply under its comment
+    let html = get(&st, &format!("/posts/{n}")).html;
+    assert!(html.contains("Comments (2)") && html.contains("Noted.") && html.contains("Thanks."), "{html}");
+    // a notice with comments cannot be deleted
+    let r = post(&st, &format!("/posts/{n}/delete"), &[]);
+    assert_ne!(r.status, 303);
+    assert!(st.get("post", &n).is_ok());
+    // deleting the comments, the reply first
+    let reply = names.iter().map(|x| x.trim_end_matches(".md")).find(|k| *k != c).unwrap().to_string();
+    for k in [&reply, &c] {
+        let r = post(&st, &format!("/comments/{k}/delete"), &[("post", &n)]);
+        assert_eq!(r.status, 303, "{}", r.html);
+    }
+    assert_eq!(st.count("notice_comment", &[]).unwrap(), 0);
+}
