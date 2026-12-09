@@ -49,6 +49,13 @@ fn accepts_the_base_schema() {
 }
 
 #[test]
+fn a_slugkey_entity_takes_its_keys_from_its_heading() {
+    let s = Schema::from_er(&body("        text title \"heading\"\n", "").replace("key id PK", "slugkey id PK"), 1)
+        .unwrap();
+    assert_eq!(s.entities[0].key_kind, KeyKind::Slug);
+}
+
+#[test]
 fn templates_place_keys() {
     let s = Schema::from_er(&body("", "").replace("items/{id}.md", "i/{id:bucket}/{id}.md"), 1).unwrap();
     assert_eq!(s.entities[0].file.path_of("F1234").unwrap(), "i/F12xx/F1234.md");
@@ -95,6 +102,12 @@ fn rejects_each_er_rule() {
             Rule::SectionTwice,
         ),
         ("two heading", body("        text a \"heading\"\n        text b \"heading\"\n", ""), Rule::HeadingTwice),
+        (
+            "slugkey without a heading",
+            body("        text a\n", "").replace("key id PK", "slugkey id PK"),
+            Rule::SlugWithoutHeading,
+        ),
+        ("slugkey as an attribute", body("        slugkey other\n", ""), Rule::KeyTypeElsewhere),
         ("two body", body("        text a \"body\"\n        text b \"body\"\n", ""), Rule::BodyTwice),
         ("field twice", body("        text a\n        text a\n", ""), Rule::FieldTwice),
         ("ref name of a field", body("        text parent\n", "    item |o--o{ item : parent\n"), Rule::FieldTwice),

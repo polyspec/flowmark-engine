@@ -36,7 +36,7 @@ pub const OPERATIONS: &[Operation] = &[
     ),
     (
         "insert",
-        "Create a record; returns its key. `key` is required for a user key and refused for a timekey.",
+        "Create a record; returns its key. `key` is required for a user key, refused for a timekey, and made from the heading for a slugkey when it is not given.",
         &[("entity", "string", true), ("key", "string", false), ("fields", "object", true)],
     ),
     (
@@ -219,7 +219,7 @@ pub fn schema_json(schema: &Schema) -> Json {
         "entities": schema.entities.iter().map(|e| json!({
             "name": e.name,
             "file": e.file.raw,
-            "key": { "name": e.key_name, "kind": if e.key_kind == KeyKind::User { "key" } else { "timekey" } },
+            "key": { "name": e.key_name, "kind": match e.key_kind { KeyKind::User => "key", KeyKind::Time => "timekey", KeyKind::Slug => "slugkey" } },
             "fields": e.fields.iter().map(field).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "machines": schema.machines.iter().map(|m| json!({

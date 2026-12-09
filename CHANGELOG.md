@@ -20,6 +20,9 @@ board's timings on each platform (see README, CI and releases).
   duplicate keys, unreadable files, symlinks) with links to the files; it is removed when nothing is left.
 - `links`, `referrers` and `tree` follow references from a record, to a record, and down a parent field of its
   own entity, on the library, the CLI and MCP; `links` says of each target whether a record holds it.
+- `slugkey` makes a record's key from its heading when the caller gives none: the heading in ASCII (other scripts
+  transliterated), lower case, words joined by `-`, numbered from `-2` while another record holds it. The key
+  stays when the heading changes.
 - The saved index is format 3: older ones are read again from the files.
 
 ## 0.0.4

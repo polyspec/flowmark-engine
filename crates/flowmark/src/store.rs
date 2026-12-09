@@ -792,10 +792,10 @@ impl Store {
         match (e.key_kind, key) {
             (KeyKind::User, None) => return Err(invalid("", &e.key_name, "required")),
             (KeyKind::Time, Some(k)) => return Err(invalid(k, &e.key_name, "key_generated")),
-            (KeyKind::User, Some(k)) => {
+            (KeyKind::User | KeyKind::Slug, Some(k)) => {
                 key::check_user(k).map_err(|rule| invalid(k, &e.key_name, rule))?;
             }
-            (KeyKind::Time, None) => {}
+            (KeyKind::Time | KeyKind::Slug, None) => {}
         }
         self.locked(|| {
             let rank = e.fields.iter().find(|f| f.ty == Type::Rank);
@@ -821,6 +821,27 @@ impl Store {
                         return Err(invalid(k, &e.key_name, "unique"));
                     }
                     Ok(k.to_string())
+                }
+                None if e.key_kind == KeyKind::Slug => {
+                    // the heading's slug, numbered from 2 while another record holds it (or its case)
+                    let heading = e.fields.iter().find(|f| f.place == Place::Heading).and_then(|f| fields.get(&f.name));
+                    let base = key::slug(match heading {
+                        Some(Value::Str(h)) => h,
+                        _ => "",
+                    });
+                    let mut n = 1;
+                    loop {
+                        let k = if n == 1 { base.clone() } else { format!("{base}-{n}") };
+                        n += 1;
+                        if self.key_taken(e, &k)? {
+                            continue;
+                        }
+                        let text = self.render(e, &k, &fields)?;
+                        let (_, p) = self.path_of(e, &k)?;
+                        if fsio::create_new(&self.root, &p, text.as_bytes())? {
+                            break Ok(k);
+                        }
+                    }
                 }
                 None => {
                     // under the lock, so every key the engine makes in this store comes after the ones before it

@@ -44,6 +44,8 @@ pub enum Rule {
     ListUnique,
     FieldTwice,
     HeadingTwice,
+    /// A `slugkey` entity has no heading field to make its keys from.
+    SlugWithoutHeading,
     BodyTwice,
     SectionTwice,
     /// A section titled as the references' section (`## Links`, §11).
@@ -103,6 +105,7 @@ impl Rule {
             ListUnique => "list_unique",
             FieldTwice => "field_twice",
             HeadingTwice => "heading_twice",
+            SlugWithoutHeading => "slug_without_heading",
             BodyTwice => "body_twice",
             SectionTwice => "section_twice",
             SectionReserved => "section_reserved",
@@ -176,6 +179,8 @@ pub enum KeyKind {
     User,
     /// Made by the engine (§5).
     Time,
+    /// Made by the engine from the record's heading, or given by the caller (§5).
+    Slug,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -516,6 +521,7 @@ fn parse_er(text: &str, first_line: usize) -> Result<Vec<Entity>, SchemaError> {
             let kind = match (base, list, &comment) {
                 ("key", false, None) => KeyKind::User,
                 ("timekey", false, None) => KeyKind::Time,
+                ("slugkey", false, None) => KeyKind::Slug,
                 _ => return err(n, col, Rule::KeyField, fname),
             };
             if key.is_some() {
@@ -533,7 +539,7 @@ fn parse_er(text: &str, first_line: usize) -> Result<Vec<Entity>, SchemaError> {
             "datetime" => Type::Datetime,
             "rank" => Type::Rank,
             "enum" => Type::Enum(Vec::new()),
-            "key" | "timekey" => return err(n, col, Rule::KeyTypeElsewhere, base),
+            "key" | "timekey" | "slugkey" => return err(n, col, Rule::KeyTypeElsewhere, base),
             _ => return err(n, col, Rule::UnknownType, base),
         };
         let mut f = Field {
@@ -653,6 +659,9 @@ fn parse_er(text: &str, first_line: usize) -> Result<Vec<Entity>, SchemaError> {
         }
         if e.fields.iter().filter(|f| f.place == Place::Heading).count() > 1 {
             return err(e.line, 1, Rule::HeadingTwice, e.name.as_str());
+        }
+        if e.key_kind == KeyKind::Slug && !e.fields.iter().any(|f| f.place == Place::Heading) {
+            return err(e.line, 1, Rule::SlugWithoutHeading, e.name.as_str());
         }
         if e.fields.iter().filter(|f| f.place == Place::Body).count() > 1 {
             return err(e.line, 1, Rule::BodyTwice, e.name.as_str());
