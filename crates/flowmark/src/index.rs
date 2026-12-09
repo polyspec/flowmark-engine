@@ -46,6 +46,27 @@ pub struct EntityIndex {
     pub symlinks: Vec<String>,
     /// Derived from `entries`, for the write checks: each a single lookup instead of a pass over the entries.
     pub lookup: Lookup,
+    /// The records whose file was renamed or moved since the last time they were taken (`Moves`).
+    pub moves: Moves,
+}
+
+/// What an update of the index saw come and go, and the renames it found in them: a key whose file is gone and a
+/// new key whose file is the same file (§11). Not part of the index's meaning: two indexes of the same files are
+/// equal whatever their moves.
+#[derive(Debug, Clone, Default)]
+pub struct Moves {
+    gone: Vec<(String, Entry)>,
+    came: Vec<String>,
+    /// `(old key, new key)`, in the order found, until the store takes them to rewrite the links to the old key.
+    pub renamed: Vec<(String, String)>,
+    /// How each rename was known: `"id"` (the file's identity) or `"hash"` (its content), as `renamed` is.
+    pub by: Vec<&'static str>,
+}
+
+impl PartialEq for Moves {
+    fn eq(&self, _: &Moves) -> bool {
+        true
+    }
 }
 
 /// The values the write checks look up (§8, §11), kept with the entries they come from.
@@ -144,16 +165,60 @@ impl EntityIndex {
 
     /// Put `entry` under `key`, returning the entry it replaces.
     pub fn put(&mut self, e: &Entity, key: String, entry: Entry) -> Option<Entry> {
-        let old = self.take(e, &key);
+        let old = self.remove(e, &key);
+        if old.is_none() {
+            self.moves.came.push(key.clone());
+        }
         self.note(e, &key, &entry, true);
         self.entries.insert(key, entry);
         old
     }
 
+    /// Take the entry of a key whose file is gone.
     pub fn take(&mut self, e: &Entity, key: &str) -> Option<Entry> {
+        let old = self.remove(e, key)?;
+        self.moves.gone.push((key.to_string(), old.clone()));
+        Some(old)
+    }
+
+    fn remove(&mut self, e: &Entity, key: &str) -> Option<Entry> {
         let old = self.entries.remove(key)?;
         self.note(e, key, &old, false);
         Some(old)
+    }
+
+    /// Pair the keys that went with the keys that came, one to one: first by the file's identity, then by its
+    /// content. A pair is a rename (`Moves::renamed`); what does not pair is no rename, and is not guessed.
+    pub fn settle_moves(&mut self) {
+        let gone = std::mem::take(&mut self.moves.gone);
+        let came: Vec<String> =
+            std::mem::take(&mut self.moves.came).into_iter().filter(|k| self.entries.contains_key(k)).collect();
+        let gone: Vec<(String, Entry)> = gone.into_iter().filter(|(k, _)| !self.entries.contains_key(k)).collect();
+        let mut used_came = vec![false; came.len()];
+        let mut used_gone = vec![false; gone.len()];
+        for (by, same) in [
+            ("id", (&|a: &Entry, b: &Entry| a.id.is_some() && a.id == b.id) as &dyn Fn(&Entry, &Entry) -> bool),
+            ("hash", &|a: &Entry, b: &Entry| a.hash == b.hash),
+        ] {
+            for (g, (old, ge)) in gone.iter().enumerate() {
+                if used_gone[g] {
+                    continue;
+                }
+                let hits: Vec<usize> =
+                    (0..came.len()).filter(|&c| !used_came[c] && same(ge, &self.entries[&came[c]])).collect();
+                let [c] = hits[..] else { continue };
+                // one to one: no other gone file is the same as the one that came
+                let back =
+                    gone.iter().enumerate().filter(|(g2, (_, x))| !used_gone[*g2] && same(x, &self.entries[&came[c]]));
+                if back.count() != 1 {
+                    continue;
+                }
+                used_gone[g] = true;
+                used_came[c] = true;
+                self.moves.renamed.push((old.clone(), came[c].clone()));
+                self.moves.by.push(by);
+            }
+        }
     }
 
     /// The greatest rank any record holds.
@@ -302,6 +367,7 @@ pub fn refresh(root: &Path, e: &Entity, old: Option<EntityIndex>) -> Result<(Ent
             ix.take(e, &k);
         }
     }
+    ix.settle_moves();
     Ok((ix, stale))
 }
 
@@ -528,6 +594,8 @@ fn from_disk(e: &Entity, bytes: &[u8]) -> Option<EntityIndex> {
         };
         ix.put(e, key, Entry { path, size, mtime_ns, hash, id, front });
     }
+    // a loaded index saw nothing come or go
+    ix.moves = Moves::default();
     for _ in 0..i.u32()? {
         ix.duplicates.push((i.str()?.to_string(), i.str()?.to_string()));
     }
@@ -696,6 +764,10 @@ impl Cache {
     /// Run `f` on the current index of `e`, without copying it: the cached one with the notified paths read
     /// again, after a loss of events the cached one checked by stat, and at first the saved one checked by stat.
     pub fn with<T>(&self, root: &Path, e: &Entity, f: impl FnOnce(&EntityIndex) -> T) -> Result<T> {
+        self.with_mut(root, e, |ix| f(ix))
+    }
+
+    fn with_mut<T>(&self, root: &Path, e: &Entity, f: impl FnOnce(&mut EntityIndex) -> T) -> Result<T> {
         let slot = self.entities.lock().unwrap_or_else(|p| p.into_inner()).entry(e.name.clone()).or_default().clone();
         let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
         // the entity's notified paths are taken under its lock: a later caller finds them applied, not in flight
@@ -746,6 +818,16 @@ impl Cache {
         Ok(f(slot.ix.insert(ix)))
     }
 
+    /// The renames the index of `e` found since they were last taken (`Moves::renamed`), with how each was known,
+    /// after the notified paths are applied.
+    pub fn take_renames(&self, root: &Path, e: &Entity) -> Result<Vec<(String, String, &'static str)>> {
+        self.with_mut(root, e, |ix| {
+            let r = std::mem::take(&mut ix.moves.renamed);
+            let by = std::mem::take(&mut ix.moves.by);
+            r.into_iter().zip(by).map(|((a, b), by)| (a, b, by)).collect()
+        })
+    }
+
     /// The current index of `e` (`with`), copied.
     pub fn get(&self, root: &Path, e: &Entity) -> Result<EntityIndex> {
         self.with(root, e, EntityIndex::clone)
@@ -774,6 +856,7 @@ fn update_paths(root: &Path, e: &Entity, ix: &mut EntityIndex, paths: &[(String,
             return Ok(false);
         }
     }
+    ix.settle_moves();
     Ok(true)
 }
 

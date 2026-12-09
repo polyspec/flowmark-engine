@@ -19,6 +19,18 @@ use crate::value::{self, Fields, Value};
 
 pub const PLAN: &str = "migrate.json";
 
+/// A link that `settle_links` wrote again: the record, its reference field, the old and the new key of the target,
+/// and how the rename was known (`"id"` or `"hash"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Relink {
+    pub entity: String,
+    pub key: String,
+    pub field: String,
+    pub from: String,
+    pub to: String,
+    pub by: &'static str,
+}
+
 /// An opened store: its root, and the schema read from the root's `index.md`.
 pub struct Store {
     pub(crate) root: PathBuf,
@@ -268,10 +280,93 @@ impl Store {
             Some(c) if !(self.once && self.synced.load(AtomicOrdering::SeqCst)) => {
                 c.sync(&self.root)?;
                 self.synced.store(true, AtomicOrdering::SeqCst);
-                Ok(())
+                self.settle_links().map(|_| ())
             }
-            _ => Ok(()),
+            Some(_) => Ok(()),
+            None => self.settle_links().map(|_| ()),
         }
+    }
+
+    /// Follow the records renamed or moved by hand (§11): every link to a renamed record's old key is written again
+    /// to its new key, under the write lock. A rename is known by the file's identity or its content, one to one
+    /// (`EntityIndex::settle_moves`); nothing is guessed. A link already right is not written, so a second call
+    /// changes nothing. Says what it wrote.
+    pub fn settle_links(&self) -> Result<Vec<Relink>> {
+        let mut found = Vec::new();
+        for t in &self.schema.entities {
+            let linked =
+                self.schema.entities.iter().any(|x| x.fields.iter().any(|f| f.ty == Type::Ref(t.name.clone())));
+            if !linked {
+                continue;
+            }
+            let renames: Vec<(String, String, &'static str)> = match self.cache.as_deref() {
+                Some(c) => c.take_renames(&self.root, t)?,
+                None => {
+                    let ix = index::current(&self.root, t, None)?;
+                    ix.moves
+                        .renamed
+                        .iter()
+                        .cloned()
+                        .zip(ix.moves.by.iter().copied())
+                        .map(|((a, b), by)| (a, b, by))
+                        .collect()
+                }
+            };
+            for r in renames {
+                found.push((t, r));
+            }
+        }
+        if found.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.locked(|| {
+            let mut out = Vec::new();
+            for (t, (old, new, by)) in &found {
+                for x in &self.schema.entities {
+                    for f in x.fields.iter().filter(|f| f.ty == Type::Ref(t.name.clone())) {
+                        let keys: Vec<String> = self.with_index_now(x, |ix| {
+                            ix.lookup
+                                .refs
+                                .get(&f.name)
+                                .and_then(|m| m.get(old))
+                                .into_iter()
+                                .flatten()
+                                .cloned()
+                                .collect()
+                        })?;
+                        for k in keys {
+                            let Some((rel, text)) = self.read_text(x, &k)? else { continue };
+                            let Ok(mut fields) = record::parse(x, &text) else { continue };
+                            let Some(v) = fields.get_mut(&f.name) else { continue };
+                            match v {
+                                Value::Str(s) if s == old => *s = new.clone(),
+                                Value::List(items) => {
+                                    for i in items.iter_mut() {
+                                        if matches!(i, Value::Str(s) if s == old) {
+                                            *i = Value::Str(new.clone());
+                                        }
+                                    }
+                                }
+                                _ => continue,
+                            }
+                            let text2 = record::emit(x, &rel, &fields);
+                            if text2 != text {
+                                fsio::replace(&self.root, &self.root.join(&rel), text2.as_bytes())?;
+                                out.push(Relink {
+                                    entity: x.name.clone(),
+                                    key: k.clone(),
+                                    field: f.name.clone(),
+                                    from: old.clone(),
+                                    to: new.clone(),
+                                    by,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        })
     }
 
     /// The index for a read, as of the last `caught_up`: a watched store answers from its notification-fed cache.
