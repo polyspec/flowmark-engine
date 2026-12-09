@@ -23,9 +23,6 @@ seen: 2026-12-07T15:30:12Z
 slug: "two words"
 tags: [a, "b c", "d,e"]
 rank: 0i
-parent: T1
-notes: [20261207-153012-k3f9q2, 20261207-153013-aaaaaa]
-pinned: 20261207-153012-k3f9q2
 ---
 
 # Write the parser
@@ -41,6 +38,13 @@ It has two paragraphs.
 ```
 
 ### a sub heading is text too
+
+## Links
+
+- parent: [T1](T1.md)
+- notes: [20261207-153012-k3f9q2](../notes/2026/12/20261207-153012-k3f9q2.md)
+- notes: [20261207-153013-aaaaaa](../notes/2026/12/20261207-153013-aaaaaa.md)
+- pinned: [20261207-153012-k3f9q2](../notes/2026/12/20261207-153012-k3f9q2.md)
 "#;
 
 fn full_fields() -> Fields {
@@ -68,7 +72,7 @@ fn golden_full_record() {
     let e = task();
     let f = record::parse(&e, FULL).unwrap();
     assert_eq!(f, full_fields());
-    assert_eq!(record::emit(&e, &f), FULL);
+    assert_eq!(record::emit(&e, "tasks/T1.md", &f), FULL);
 }
 
 #[test]
@@ -78,17 +82,17 @@ fn golden_no_value_and_empty_forms() {
     let text = "# T\n\n## Evidence\n";
     let f = record::parse(&e, text).unwrap();
     assert_eq!(f, fields(&[("title", s("T")), ("evidence", s(""))]));
-    assert_eq!(record::emit(&e, &f), text);
+    assert_eq!(record::emit(&e, "tasks/T1.md", &f), text);
     // nothing at all
     assert_eq!(record::parse(&e, "").unwrap(), Fields::new());
-    assert_eq!(record::emit(&e, &Fields::new()), "");
+    assert_eq!(record::emit(&e, "tasks/T1.md", &Fields::new()), "");
     // an empty list is no value: not written, and `[]` reads as no value
     let f = fields(&[("title", s("T")), ("tags", Value::List(vec![]))]);
-    assert_eq!(record::emit(&e, &f), "# T\n");
+    assert_eq!(record::emit(&e, "tasks/T1.md", &f), "# T\n");
     assert_eq!(record::parse(&e, "---\ntags: []\n---\n\n# T\n").unwrap(), fields(&[("title", s("T"))]));
     // the empty string in the frontmatter is a JSON string
     let f = fields(&[("slug", s("")), ("title", s("T"))]);
-    let text = record::emit(&e, &f);
+    let text = record::emit(&e, "tasks/T1.md", &f);
     assert_eq!(text, "---\nslug: \"\"\n---\n\n# T\n");
     assert_eq!(record::parse(&e, &text).unwrap(), f);
 }
@@ -106,7 +110,7 @@ fn plain_words_and_json_strings() {
         ("quote \" and \\", "\"quote \\\" and \\\\\""),
     ] {
         let f = fields(&[("slug", s(v))]);
-        let text = record::emit(&e, &f);
+        let text = record::emit(&e, "tasks/T1.md", &f);
         assert_eq!(text, format!("---\nslug: {form}\n---\n"), "{v}");
         assert_eq!(record::parse(&e, &text).unwrap(), f, "{v}");
     }
@@ -138,6 +142,14 @@ fn rejects_each_rule() {
         ("list trailing comma", "---\ntags: [a, ]\n---\n", (2, 11, "list")),
         ("undeclared section", "# T\n\n## Notes\n\nx\n", (3, 1, "undeclared_section")),
         ("section twice", "## Evidence\n\na\n\n## Evidence\n\nb\n", (5, 1, "section_twice")),
+        ("links twice", "## Links\n\n## Links\n", (3, 1, "section_twice")),
+        ("section after links", "## Links\n\n## Evidence\n\nx\n", (3, 1, "links_not_last")),
+        ("link not a list item", "## Links\n\nparent: [T1](T1.md)\n", (3, 1, "link_line")),
+        ("link without a target", "## Links\n\n- parent: [T1]\n", (3, 1, "link_line")),
+        ("link to no file", "## Links\n\n- parent: [T1](T1)\n", (3, 11, "link_path")),
+        ("link label not its key", "## Links\n\n- parent: [T2](T1.md)\n", (3, 11, "link_label")),
+        ("link of a non-reference", "## Links\n\n- state: [T1](T1.md)\n", (3, 3, "undeclared_field")),
+        ("one reference twice", "## Links\n\n- parent: [T1](T1.md)\n- parent: [T2](T2.md)\n", (4, 1, "field_twice")),
     ];
     let mut wrong = Vec::new();
     for (name, text, (line, col, rule)) in cases {
@@ -168,9 +180,9 @@ fn reads_clear_non_standard_forms() {
         "---\nstate: \"open\"\npoints: 1\n---\n\n# T\n\n## Evidence\n\nx\n",
     ] {
         assert_eq!(record::parse(&e, text).unwrap(), f, "{text:?}");
-        assert_ne!(record::emit(&e, &f), text);
+        assert_ne!(record::emit(&e, "tasks/T1.md", &f), text);
     }
-    assert_eq!(record::emit(&e, &f), "---\nstate: open\npoints: 1\n---\n\n# T\n\n## Evidence\n\nx\n");
+    assert_eq!(record::emit(&e, "tasks/T1.md", &f), "---\nstate: open\npoints: 1\n---\n\n# T\n\n## Evidence\n\nx\n");
 }
 
 #[test]
@@ -221,10 +233,10 @@ proptest! {
     #[test]
     fn round_trip(f in any_fields()) {
         let e = task();
-        let text = record::emit(&e, &f);
+        let text = record::emit(&e, "tasks/T1.md", &f);
         let back = record::parse(&e, &text).unwrap();
         prop_assert_eq!(&back, &f);
-        prop_assert_eq!(record::emit(&e, &back), text);
+        prop_assert_eq!(record::emit(&e, "tasks/T1.md", &back), text);
     }
 
     /// Parsing never panics, whatever the bytes.
@@ -249,7 +261,7 @@ fn real_fixtures_round_trip() {
             for (rel, _) in w.records {
                 let text = std::fs::read_to_string(store.join(&rel)).unwrap();
                 let f = record::parse(e, &text).unwrap_or_else(|m| panic!("{rel}: {m:?}"));
-                assert_eq!(record::emit(e, &f), text, "{rel}");
+                assert_eq!(record::emit(e, &rel, &f), text, "{rel}");
                 n += 1;
             }
         }
@@ -276,4 +288,44 @@ fn links_relative_to_a_view() {
     for (from, link, want) in cases {
         assert_eq!(link_from(from, link), want, "{from} {link}");
     }
+}
+
+/// A reference written in the frontmatter, as before the references' section, still reads; it is not the standard
+/// form, so `check` reports it and the next write moves it into `## Links`.
+#[test]
+fn a_reference_in_the_frontmatter_reads_and_is_not_standard() {
+    let e = task();
+    let old = "---\nstate: open\nparent: T1\n---\n\n# T\n";
+    let f = record::parse(&e, old).unwrap();
+    assert_eq!(f, fields(&[("state", s("open")), ("parent", s("T1")), ("title", s("T"))]));
+    assert_eq!(
+        record::emit(&e, "tasks/T2.md", &f),
+        "---\nstate: open\n---\n\n# T\n\n## Links\n\n- parent: [T1](T1.md)\n"
+    );
+}
+
+/// A link's path is relative to the record's own folder; a target in `<…>` reads as well.
+#[test]
+fn links_are_relative_to_the_record() {
+    let e = task();
+    let f = fields(&[("pinned", s("20261207-153012-k3f9q2"))]);
+    let text = record::emit(&e, "tasks/T1.md", &f);
+    assert!(
+        text.ends_with("- pinned: [20261207-153012-k3f9q2](../notes/2026/12/20261207-153012-k3f9q2.md)\n"),
+        "{text}"
+    );
+    let schema = Schema::from_index(INDEX).unwrap();
+    let note = schema.entity("note").unwrap();
+    let f = fields(&[("body", s("b"))]);
+    assert!(!record::emit(note, "notes/2026/12/x.md", &f).contains("## Links"));
+    // a target in `<…>` (a path with a space) reads as the same link
+    let text = "---\nstate: open\n---\n\n## Links\n\n- parent: [T1](<../my tasks/T1.md>)\n";
+    assert_eq!(record::parse(&e, text).unwrap().get("parent"), Some(&s("T1")));
+}
+
+/// No section of an entity takes the references' title.
+#[test]
+fn the_links_title_is_reserved() {
+    let r = Schema::from_index(&INDEX.replace("section Evidence", "section Links"));
+    assert!(matches!(&r, Err(e) if e.to_string().contains("section_reserved")), "{r:?}");
 }

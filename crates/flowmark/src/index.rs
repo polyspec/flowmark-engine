@@ -27,6 +27,10 @@ pub struct Entry {
     pub size: u64,
     pub mtime_ns: u128,
     pub hash: u64,
+    /// The file's identity on its volume (inode and device, or the Windows file index and volume), read when the
+    /// file is read: it stays when the file is renamed or moved on its volume, so a file renamed by hand is known as
+    /// the same record. `None` where the file system gives none.
+    pub id: Option<file_id::FileId>,
     /// The frontmatter values, or why the file cannot be read.
     pub front: std::result::Result<Fields, Malformed>,
 }
@@ -42,6 +46,56 @@ pub struct EntityIndex {
     pub symlinks: Vec<String>,
     /// Derived from `entries`, for the write checks: each a single lookup instead of a pass over the entries.
     pub lookup: Lookup,
+    /// The records whose file was renamed or moved since the last time they were taken (`Moves`).
+    pub moves: Moves,
+}
+
+/// What an update of the index saw come and go, and the renames it found in them: a key whose file is gone and a
+/// new key whose file is the same file (§11). Not part of the index's meaning: two indexes of the same files are
+/// equal whatever their moves.
+#[derive(Debug, Clone, Default)]
+pub struct Moves {
+    gone: Vec<(String, Entry)>,
+    came: Vec<String>,
+    /// `(old key, new key)`, in the order found, until the store takes them to rewrite the links to the old key.
+    pub renamed: Vec<(String, String)>,
+    /// How each rename was known: `"id"` (the file's identity) or `"hash"` (its content), as `renamed` is.
+    pub by: Vec<&'static str>,
+    /// The keys whose file was read again, came or went since they were last taken: the files whose Links section
+    /// the store reads again, and whether the problems may have changed.
+    pub changed: Vec<String>,
+    /// Every rename found, old key → its latest key, kept with the saved index: a link that an editor's stale
+    /// buffer writes back to an old key is followed to the record's key now. An old key that a file holds again
+    /// leaves it.
+    pub history: BTreeMap<String, String>,
+}
+
+/// What `Cache::take_moves` hands the store for an entity.
+#[derive(Debug, Clone, Default)]
+pub struct Taken {
+    /// `(old key, new key, how it was known)`.
+    pub renamed: Vec<(String, String, &'static str)>,
+    pub history: BTreeMap<String, String>,
+    pub changed: Vec<String>,
+}
+
+impl Moves {
+    /// Hand out what was found, keeping the history.
+    pub fn take(&mut self) -> Taken {
+        let r = std::mem::take(&mut self.renamed);
+        let by = std::mem::take(&mut self.by);
+        Taken {
+            renamed: r.into_iter().zip(by).map(|((a, b), by)| (a, b, by)).collect(),
+            history: self.history.clone(),
+            changed: std::mem::take(&mut self.changed),
+        }
+    }
+}
+
+impl PartialEq for Moves {
+    fn eq(&self, _: &Moves) -> bool {
+        true
+    }
 }
 
 /// The values the write checks look up (§8, §11), kept with the entries they come from.
@@ -55,6 +109,10 @@ pub struct Lookup {
     pub ranks: BTreeMap<String, usize>,
     /// key in ASCII lower case → how many keys fold to it.
     pub folded: HashMap<String, usize>,
+    /// The keys whose file is not at its template's path (`PROBLEMS.md`).
+    pub misplaced: BTreeSet<String>,
+    /// The keys whose file cannot be read (`PROBLEMS.md`).
+    pub unreadable: BTreeSet<String>,
     /// frontmatter field → value (as JSON; each item of a list) → the keys that hold it: the records a filter's
     /// `in` or `contains` can match, so that a filtered read visits those alone.
     pub values: HashMap<String, HashMap<String, BTreeSet<String>>>,
@@ -87,6 +145,16 @@ impl EntityIndex {
                 self.lookup.folded.remove(&folded);
             }
         }
+        let flag = |s: &mut BTreeSet<String>, on: bool| {
+            if !on {
+            } else if add {
+                s.insert(key.to_string());
+            } else {
+                s.remove(key);
+            }
+        };
+        flag(&mut self.lookup.misplaced, e.file.path_of(key).is_some_and(|p| p != entry.path));
+        flag(&mut self.lookup.unreadable, entry.front.is_err());
         let Ok(front) = &entry.front else { return };
         let set = |m: &mut HashMap<String, HashMap<String, BTreeSet<String>>>, field: &str, v: String| {
             let by = m.entry(field.to_string()).or_default();
@@ -140,16 +208,83 @@ impl EntityIndex {
 
     /// Put `entry` under `key`, returning the entry it replaces.
     pub fn put(&mut self, e: &Entity, key: String, entry: Entry) -> Option<Entry> {
-        let old = self.take(e, &key);
+        let old = self.remove(e, &key);
+        self.moves.changed.push(key.clone());
+        match &old {
+            None => self.moves.came.push(key.clone()),
+            // the key's file is another file now (a save that writes a new file, or another file renamed onto it):
+            // the old file may be under another key, and the new one may have been another key's
+            Some(o) if o.id.is_some() && o.id != entry.id => {
+                self.moves.gone.push((key.clone(), o.clone()));
+                self.moves.came.push(key.clone());
+            }
+            Some(_) => {}
+        }
         self.note(e, &key, &entry, true);
         self.entries.insert(key, entry);
         old
     }
 
+    /// Take the entry of a key whose file is gone.
     pub fn take(&mut self, e: &Entity, key: &str) -> Option<Entry> {
+        let old = self.remove(e, key)?;
+        self.moves.changed.push(key.to_string());
+        self.moves.gone.push((key.to_string(), old.clone()));
+        Some(old)
+    }
+
+    fn remove(&mut self, e: &Entity, key: &str) -> Option<Entry> {
         let old = self.entries.remove(key)?;
         self.note(e, key, &old, false);
         Some(old)
+    }
+
+    /// Pair the keys that went with the keys that came, one to one: first by the file's identity, then by its
+    /// content. A pair is a rename (`Moves::renamed`); what does not pair is no rename, and is not guessed.
+    pub fn settle_moves(&mut self) {
+        let gone = std::mem::take(&mut self.moves.gone);
+        let came: Vec<String> =
+            std::mem::take(&mut self.moves.came).into_iter().filter(|k| self.entries.contains_key(k)).collect();
+        // a gone file is one whose key no longer holds it: the key is gone, or holds another file now
+        let gone: Vec<(String, Entry)> =
+            gone.into_iter().filter(|(k, x)| self.entries.get(k).is_none_or(|now| now.id != x.id)).collect();
+        let mut used_came = vec![false; came.len()];
+        let mut used_gone = vec![false; gone.len()];
+        for (by, same) in [
+            ("id", (&|a: &Entry, b: &Entry| a.id.is_some() && a.id == b.id) as &dyn Fn(&Entry, &Entry) -> bool),
+            ("hash", &|a: &Entry, b: &Entry| a.hash == b.hash),
+        ] {
+            for (g, (old, ge)) in gone.iter().enumerate() {
+                if used_gone[g] {
+                    continue;
+                }
+                // a key is not renamed to itself: its file was saved anew
+                let hits: Vec<usize> = (0..came.len())
+                    .filter(|&c| !used_came[c] && came[c] != *old && same(ge, &self.entries[&came[c]]))
+                    .collect();
+                let [c] = hits[..] else { continue };
+                // one to one: no other gone file is the same as the one that came
+                let back =
+                    gone.iter().enumerate().filter(|(g2, (_, x))| !used_gone[*g2] && same(x, &self.entries[&came[c]]));
+                if back.count() != 1 {
+                    continue;
+                }
+                used_gone[g] = true;
+                used_came[c] = true;
+                self.moves.renamed.push((old.clone(), came[c].clone()));
+                self.moves.by.push(by);
+            }
+        }
+        for (old, new) in self.moves.renamed.clone() {
+            for v in self.moves.history.values_mut() {
+                if *v == old {
+                    *v = new.clone();
+                }
+            }
+            self.moves.history.insert(old, new);
+        }
+        let entries = &self.entries;
+        self.moves.history.retain(|o, n| !entries.contains_key(o) && o != n);
     }
 
     /// The greatest rank any record holds.
@@ -201,7 +336,8 @@ fn read_entry(root: &Path, e: &Entity, rel: &str) -> Result<Option<Entry>> {
         Ok(t) => front_of(e, t),
         Err(u) => Err(Malformed { line: 1, col: u.valid_up_to() + 1, rule: "utf8" }),
     };
-    Ok(Some(Entry { path: rel.to_string(), size, mtime_ns, hash: fnv(&bytes), front }))
+    let id = file_id::get_file_id(&p).ok();
+    Ok(Some(Entry { path: rel.to_string(), size, mtime_ns, hash: fnv(&bytes), id, front }))
 }
 
 fn insert(ix: &mut EntityIndex, e: &Entity, key: String, entry: Entry) {
@@ -233,10 +369,14 @@ pub fn refresh(root: &Path, e: &Entity, old: Option<EntityIndex>) -> Result<(Ent
     let hash = schema_hash(e);
     // the old index is changed in place only when it holds no duplicate: which file of a key is the record then
     // depends on the order of the walk, which a scan from nothing settles
+    let history = old.as_ref().map(|o| o.moves.history.clone()).unwrap_or_default();
     let old = old.filter(|o| o.schema_hash == hash && o.duplicates.is_empty());
     let mut stale = old.is_none();
+    // a scan from nothing has nothing to compare with: what it finds came from no change
+    let fresh = old.is_none();
     let old_scanned = old.as_ref().map_or(0, |o| o.scanned_ns);
     let mut ix = old.unwrap_or_else(|| EntityIndex { schema_hash: hash, ..Default::default() });
+    ix.moves.history = history;
     ix.scanned_ns = now_ns();
     let (found, mut symlinks) = fsio::walk_stat(root, e.file.folder())?;
     symlinks.sort();
@@ -297,6 +437,10 @@ pub fn refresh(root: &Path, e: &Entity, old: Option<EntityIndex>) -> Result<(Ent
             ix.take(e, &k);
         }
     }
+    if fresh {
+        ix.moves = Moves { history: std::mem::take(&mut ix.moves.history), ..Default::default() };
+    }
+    ix.settle_moves();
     Ok((ix, stale))
 }
 
@@ -305,7 +449,7 @@ fn index_path(root: &Path, e: &Entity) -> PathBuf {
 }
 
 /// The first bytes of an index file and the version of its layout.
-const MAGIC: &[u8; 8] = b"FMIX\0\0\0\x01";
+const MAGIC: &[u8; 8] = b"FMIX\0\0\0\x03";
 
 /// The index file: a flat binary layout, written and read in one pass (JSON took 180 ms to write and 145 ms to
 /// read for 100,000 records). Integers are little-endian; a string is its length (u32) and its UTF-8 bytes.
@@ -416,6 +560,24 @@ fn to_disk(e: &Entity, ix: &EntityIndex) -> Vec<u8> {
         o.u64(x.size);
         o.u128(x.mtime_ns);
         o.u64(x.hash);
+        match x.id {
+            None => o.u8(0),
+            Some(file_id::FileId::Inode { device_id, inode_number }) => {
+                o.u8(1);
+                o.u64(device_id);
+                o.u64(inode_number);
+            }
+            Some(file_id::FileId::LowRes { volume_serial_number, file_index }) => {
+                o.u8(2);
+                o.u64(u64::from(volume_serial_number));
+                o.u64(file_index);
+            }
+            Some(file_id::FileId::HighRes { volume_serial_number, file_id }) => {
+                o.u8(3);
+                o.u64(volume_serial_number);
+                o.u128(file_id);
+            }
+        }
         match &x.front {
             Ok(f) => {
                 o.u8(0);
@@ -438,6 +600,11 @@ fn to_disk(e: &Entity, ix: &EntityIndex) -> Vec<u8> {
     for (k, p) in &ix.duplicates {
         o.str(k);
         o.str(p);
+    }
+    o.u32(ix.moves.history.len());
+    for (a, b) in &ix.moves.history {
+        o.str(a);
+        o.str(b);
     }
     o.u32(ix.symlinks.len());
     for p in &ix.symlinks {
@@ -463,6 +630,10 @@ fn known_rule(s: &str) -> &'static str {
         "plain",
         "trailing",
         "list",
+        "links_not_last",
+        "link_line",
+        "link_path",
+        "link_label",
     ];
     RULES.iter().find(|r| **r == s).copied().unwrap_or("unknown")
 }
@@ -480,6 +651,13 @@ fn from_disk(e: &Entity, bytes: &[u8]) -> Option<EntityIndex> {
         let key = i.str()?.to_string();
         let path = i.str()?.to_string();
         let (size, mtime_ns, hash) = (i.u64()?, i.u128()?, i.u64()?);
+        let id = match i.u8()? {
+            0 => None,
+            1 => Some(file_id::FileId::new_inode(i.u64()?, i.u64()?)),
+            2 => Some(file_id::FileId::new_low_res(u32::try_from(i.u64()?).ok()?, i.u64()?)),
+            3 => Some(file_id::FileId::new_high_res(i.u64()?, i.u128()?)),
+            _ => return None,
+        };
         let front = match i.u8()? {
             0 => {
                 let mut f = Fields::new();
@@ -492,10 +670,16 @@ fn from_disk(e: &Entity, bytes: &[u8]) -> Option<EntityIndex> {
             1 => Err(Malformed { line: i.u32()?, col: i.u32()?, rule: known_rule(i.str()?) }),
             _ => return None,
         };
-        ix.put(e, key, Entry { path, size, mtime_ns, hash, front });
+        ix.put(e, key, Entry { path, size, mtime_ns, hash, id, front });
     }
+    // a loaded index saw nothing come or go
+    ix.moves = Moves::default();
     for _ in 0..i.u32()? {
         ix.duplicates.push((i.str()?.to_string(), i.str()?.to_string()));
+    }
+    for _ in 0..i.u32()? {
+        let (a, b) = (i.str()?.to_string(), i.str()?.to_string());
+        ix.moves.history.insert(a, b);
     }
     for _ in 0..i.u32()? {
         ix.symlinks.push(i.str()?.to_string());
@@ -662,6 +846,10 @@ impl Cache {
     /// Run `f` on the current index of `e`, without copying it: the cached one with the notified paths read
     /// again, after a loss of events the cached one checked by stat, and at first the saved one checked by stat.
     pub fn with<T>(&self, root: &Path, e: &Entity, f: impl FnOnce(&EntityIndex) -> T) -> Result<T> {
+        self.with_mut(root, e, |ix| f(ix))
+    }
+
+    fn with_mut<T>(&self, root: &Path, e: &Entity, f: impl FnOnce(&mut EntityIndex) -> T) -> Result<T> {
         let slot = self.entities.lock().unwrap_or_else(|p| p.into_inner()).entry(e.name.clone()).or_default().clone();
         let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
         // the entity's notified paths are taken under its lock: a later caller finds them applied, not in flight
@@ -712,6 +900,19 @@ impl Cache {
         Ok(f(slot.ix.insert(ix)))
     }
 
+    /// The renames the index of `e` found since they were last taken (`Moves::renamed`), with how each was known,
+    /// after the notified paths are applied.
+    pub fn take_moves(&self, root: &Path, e: &Entity) -> Result<Taken> {
+        self.with_mut(root, e, |ix| {
+            let t = ix.moves.take();
+            // the history is kept with the saved index, so that a process that starts after a rename has it
+            if !t.renamed.is_empty() {
+                let _ = save(root, e, ix);
+            }
+            t
+        })
+    }
+
     /// The current index of `e` (`with`), copied.
     pub fn get(&self, root: &Path, e: &Entity) -> Result<EntityIndex> {
         self.with(root, e, EntityIndex::clone)
@@ -740,6 +941,7 @@ fn update_paths(root: &Path, e: &Entity, ix: &mut EntityIndex, paths: &[(String,
             return Ok(false);
         }
     }
+    ix.settle_moves();
     Ok(true)
 }
 

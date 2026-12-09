@@ -35,6 +35,38 @@ pub fn check_user(k: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The longest slug the engine makes, so that a numbered one stays within a key's 128 bytes.
+pub const SLUG_MAX: usize = 64;
+
+/// The key a `slugkey` record takes from its heading (§5): the heading in ASCII (other scripts transliterated),
+/// lower case, each run of other characters one `-`, at most `SLUG_MAX` bytes, cut at a `-` where it can be. An
+/// empty slug is `untitled`, and a reserved one takes `-1`, so that the result is always a valid key.
+pub fn slug(heading: &str) -> String {
+    let ascii = deunicode::deunicode(heading).to_ascii_lowercase();
+    let mut out = String::new();
+    for c in ascii.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    if out.len() > SLUG_MAX {
+        let cut = out[..SLUG_MAX].rfind('-').filter(|&i| i > SLUG_MAX / 2).unwrap_or(SLUG_MAX);
+        out.truncate(cut);
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        out = "untitled".into();
+    }
+    if check_user(&out) == Err("key_reserved") {
+        out.push_str("-1");
+    }
+    out
+}
+
 /// `YYYYMMDD-HHMMSS.ffffff-xxxx`, or the earlier `YYYYMMDD-HHMMSS-xxxxxx`, which stays valid (§5).
 pub fn is_timekey(k: &str) -> bool {
     let b = k.as_bytes();
@@ -54,7 +86,7 @@ pub fn is_timekey(k: &str) -> bool {
 
 pub fn check(kind: KeyKind, k: &str) -> Result<(), &'static str> {
     match kind {
-        KeyKind::User => check_user(k),
+        KeyKind::User | KeyKind::Slug => check_user(k),
         KeyKind::Time if is_timekey(k) => Ok(()),
         KeyKind::Time => Err("timekey_syntax"),
     }

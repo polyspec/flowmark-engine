@@ -41,11 +41,25 @@ Each record is one file, `tasks/T1.md`:
 ---
 state: active
 rank: r
-parent: T0
 ---
 
 # Write the parser
+
+## Links
+
+- parent: [T0](T0.md)
 ```
+
+A reference is a link in the record's `## Links` section, so the file opens its target in any editor: the label
+is the target's key, and the path is computed from it. The section is the engine's.
+
+Files can be renamed, moved and deleted by hand. The index keeps each file's identity, so a record renamed or
+moved by hand is followed and every link to it is written again: a swap, a chain, a rename while the engine was
+off, and an editor's stale buffer that writes an old link back are followed too. What is not certain is not
+guessed: a deleted target, or two copies of it, leaves the link as it is, and `PROBLEMS.md` at the store root
+lists it, with the other problems the engine cannot settle (misplaced files, duplicate keys, unreadable files).
+The file is removed when nothing is left. The rules and the experiments behind them, run on Linux, macOS and
+Windows, are in design §11.
 
 ## Use
 
@@ -57,6 +71,9 @@ flowmark insert task '{"title":"Write the parser"}' --key T1
 flowmark get task T1
 flowmark update task T1 '{"state":"active"}' --expected '{"state":"open"}'
 flowmark next task T1          # where the state can go, and what each state requires
+flowmark links task T2         # the records T2 points at, and whether each exists
+flowmark referrers task T1     # the records that point at T1
+flowmark tree task T1 parent   # the records under T1 through its parent field
 flowmark list task --where '{"state":{"in":["open","active"]}}' --order rank --limit 20
 flowmark count task --where '{"state":"open"}'
 flowmark count task --by state

@@ -42,7 +42,23 @@ jobs:
       - run: rustup component add rustfmt clippy
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
+      # the hand-link experiments (tests/hand_links.rs) write what they observed on this platform to the summary
       - run: cargo test --locked
+        shell: bash
+        env:
+          FLOWMARK_HAND_LINKS_REPORT: ${{ runner.temp }}/hand-links.md
+      - name: hand-link observations
+        if: always()
+        shell: bash
+        run: |
+          f="$RUNNER_TEMP/hand-links.md"
+          if [ -f "$f" ]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; cp "$f" "hand-links-${{ matrix.os }}.md"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hand-links-${{ matrix.os }}
+          path: hand-links-${{ matrix.os }}.md
+          if-no-files-found: ignore
 
   # the board's timings on 50,000 posts, each platform's in the job's summary and in the release
   bench:

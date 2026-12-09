@@ -36,7 +36,7 @@ pub const OPERATIONS: &[Operation] = &[
     ),
     (
         "insert",
-        "Create a record; returns its key. `key` is required for a user key and refused for a timekey.",
+        "Create a record; returns its key. `key` is required for a user key, refused for a timekey, and made from the heading for a slugkey when it is not given.",
         &[("entity", "string", true), ("key", "string", false), ("fields", "object", true)],
     ),
     (
@@ -53,6 +53,21 @@ pub const OPERATIONS: &[Operation] = &[
         "delete",
         "Delete a record that no record points at, if `expected` still holds.",
         &[("entity", "string", true), ("key", "string", true), ("expected", "object", false)],
+    ),
+    (
+        "links",
+        "The records a record points at, in its Links section's order: field, entity, key, and whether the record exists.",
+        &[("entity", "string", true), ("key", "string", true)],
+    ),
+    (
+        "referrers",
+        "The records that point at a record: entity, key and field.",
+        &[("entity", "string", true), ("key", "string", true)],
+    ),
+    (
+        "tree",
+        "The records under a record through a parent field of its own entity, depth first: key and depth.",
+        &[("entity", "string", true), ("key", "string", true), ("field", "string", true)],
     ),
     (
         "next",
@@ -204,7 +219,7 @@ pub fn schema_json(schema: &Schema) -> Json {
         "entities": schema.entities.iter().map(|e| json!({
             "name": e.name,
             "file": e.file.raw,
-            "key": { "name": e.key_name, "kind": if e.key_kind == KeyKind::User { "key" } else { "timekey" } },
+            "key": { "name": e.key_name, "kind": match e.key_kind { KeyKind::User => "key", KeyKind::Time => "timekey", KeyKind::Slug => "slugkey" } },
             "fields": e.fields.iter().map(field).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "machines": schema.machines.iter().map(|m| json!({
@@ -334,6 +349,36 @@ pub fn call(store: &Store, op: &str, args: &Json) -> Result<Json> {
             let expected = read_patch(e, key, obj(args, "expected", false)?)?;
             store.delete(entity, key, &expected)?;
             Ok(json!({ "deleted": key }))
+        }
+        "links" => {
+            let (entity, key) = (s(args, "entity")?, s(args, "key")?);
+            Ok(json!(
+                store
+                    .links(entity, key)?
+                    .iter()
+                    .map(|l| json!({"field": l.field, "entity": l.entity, "key": l.key, "exists": l.exists}))
+                    .collect::<Vec<_>>()
+            ))
+        }
+        "referrers" => {
+            let (entity, key) = (s(args, "entity")?, s(args, "key")?);
+            Ok(json!(
+                store
+                    .referrers(entity, key)?
+                    .iter()
+                    .map(|r| json!({"entity": r.entity, "key": r.key, "field": r.field}))
+                    .collect::<Vec<_>>()
+            ))
+        }
+        "tree" => {
+            let (entity, key, field) = (s(args, "entity")?, s(args, "key")?, s(args, "field")?);
+            Ok(json!(
+                store
+                    .tree(entity, key, field)?
+                    .iter()
+                    .map(|(depth, k)| json!({"key": k, "depth": depth}))
+                    .collect::<Vec<_>>()
+            ))
         }
         "next" => {
             let (entity, key) = (s(args, "entity")?, s(args, "key")?);

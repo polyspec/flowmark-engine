@@ -36,7 +36,8 @@ fn parse_json(name: &str, text: &str) -> Result<Json, Error> {
 fn cli_args(op: &str, pos: &[String], flags: &Map<String, Json>) -> Result<Json, Error> {
     let positional: &[&str] = match op {
         "schema" | "check" | "migrate" => &[],
-        "get" | "next" | "delete" => &["entity", "key"],
+        "get" | "next" | "delete" | "links" | "referrers" => &["entity", "key"],
+        "tree" => &["entity", "key", "field"],
         "list" | "count" => &["entity"],
         "insert" => &["entity", "fields"],
         "update" => &["entity", "key", "patch"],

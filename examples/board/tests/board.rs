@@ -117,7 +117,7 @@ fn a_post_is_a_markdown_file() {
     assert!(flowmark::key::is_timekey(&key) && key.len() == 27, "a timekey to the microsecond: {key}");
     assert_eq!(
         file(dir.path(), "posts", &key),
-        "---\nstate: published\nauthor: kim\ntags: [rust, git]\nboard: free\n---\n\n# <b>hello</b> & bye\n\nline one\nline two\n"
+        "---\nstate: published\nauthor: kim\ntags: [rust, git]\n---\n\n# <b>hello</b> & bye\n\nline one\nline two\n\n## Links\n\n- board: [free](../../../../boards/free.md)\n"
     );
     let r = get(&st, &format!("/posts/{key}"));
     assert!(
@@ -352,6 +352,8 @@ fn the_readme_shows_what_the_board_does() {
     let post = schema.entity("post").unwrap();
     let file = blocks(doc, "```markdown\n")[0];
     let fields = flowmark::record::parse(post, file).unwrap();
-    assert_eq!(flowmark::record::emit(post, &fields), file);
+    let path = post.file.path_of("20261209-031522.481920-k3f9").unwrap();
+    assert!(doc.contains(&format!("`{path}`")), "the README names the post's path");
+    assert_eq!(flowmark::record::emit(post, &path, &fields), file);
     assert!(flowmark::value::validate(&schema, post, &fields).is_empty());
 }
