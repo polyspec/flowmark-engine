@@ -8,6 +8,17 @@ board's timings on each platform (see README, CI and releases).
 - CI can release a tag already pushed (`gh workflow run ci.yml -f tag=vX.Y.Z`): every job runs on the tag's commit
   and the release is built as the workflow on main says; the tag does not move. 0.0.1 and 0.0.2 are released so; such a release
   does not take "latest".
+- References are links: a record ends with a `## Links` section, one line per reference, `- field: [key](path)`, the
+  path relative to the record. A reference in the frontmatter still reads and moves to the section on the next
+  write. The section title `Links` is reserved.
+- A record renamed or moved by hand is followed: the index keeps each file's identity, pairs a key that went with a
+  key that came one to one (by the file, then by its content), and the store writes the links to the old key again.
+  A swap of two files, a chain of renames, a rename while the engine is off and an editor's stale buffer that writes
+  an old link back (through the rename history) are followed; a copy that leaves two candidates, and a delete, are
+  not guessed. The Links section of a changed file is kept standard; the rest of the file is not touched.
+- `PROBLEMS.md` at the store root lists what the engine could not settle (dangling links, misplaced files,
+  duplicate keys, unreadable files, symlinks) with links to the files; it is removed when nothing is left.
+- The saved index is format 3: older ones are read again from the files.
 
 ## 0.0.4
 
