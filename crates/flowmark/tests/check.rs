@@ -39,7 +39,7 @@ fn each_rule_is_reported() {
     let ok = "---\nstate: open\nrank: i\n---\n\n# x\n";
     write(root, "tasks/M1.md", "---\ncolour: red\n---\n");
     write(root, "tasks/E1.md", "---\nstate: lost\nrank: i\n---\n\n# x\n");
-    write(root, "tasks/D1.md", "---\nstate: open\nrank: i\nparent: T9\n---\n\n# x\n");
+    write(root, "tasks/D1.md", "---\nstate: open\nrank: i\n---\n\n# x\n\n## Links\n\n- parent: [T9](T9.md)\n");
     write(root, "tasks/sub/P1.md", ok);
     write(root, "tasks/x/T1.md", ok);
     write(root, "tasks/L1.md", "---\nstate: open\nrank: i\n---\n\n# x\n\nsee [the spec](../spec.md)\n");

@@ -168,7 +168,7 @@ impl Store {
             let read = crate::fsio::par_map(&entries, |(_, entry)| {
                 let text = std::fs::read_to_string(self.root.join(&entry.path)).ok()?;
                 Some(record::parse(e, &text).map(|fields| {
-                    let standard = record::emit(e, &fields) == text;
+                    let standard = record::emit(e, &entry.path, &fields) == text;
                     let invalid = value::validate(&self.schema, e, &fields);
                     (fields, standard, invalid)
                 }))

@@ -41,11 +41,17 @@ Each record is one file, `tasks/T1.md`:
 ---
 state: active
 rank: r
-parent: T0
 ---
 
 # Write the parser
+
+## Links
+
+- parent: [T0](T0.md)
 ```
+
+A reference is a link in the record's `## Links` section: the link's path is the fact, so the file opens its
+target in any editor; the label is the target's key.
 
 ## Use
 

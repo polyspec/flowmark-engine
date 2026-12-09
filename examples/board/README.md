@@ -62,12 +62,15 @@ A post is one file, `posts/202612/09/031522/20261209-031522.481920-k3f9.md`:
 state: published
 author: kim
 tags: [rust, git]
-board: free
 ---
 
 # Hello
 
 The first post of the board.
+
+## Links
+
+- board: [free](../../../../boards/free.md)
 ```
 
 ## What it shows

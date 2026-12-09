@@ -371,7 +371,8 @@ impl Store {
         if let Some((field, rule)) = value::validate(&self.schema, e, f).into_iter().next() {
             return Err(Error::Invalid { key: key.to_string(), field, rule });
         }
-        let text = record::emit(e, f);
+        let path = e.file.path_of(key).ok_or_else(|| invalid(key, "", "key_template"))?;
+        let text = record::emit(e, &path, f);
         match record::parse(e, &text) {
             Ok(back) if back == *f => Ok(text),
             back => {
@@ -512,7 +513,10 @@ impl Store {
                 let v = key::rank_between(last.as_deref(), None).ok_or_else(|| invalid(shown, &r.name, "rank"))?;
                 fields.insert(r.name.clone(), Value::Str(v));
             }
-            let text = self.render(e, shown, &fields)?;
+            // a reference's link is relative to the record's own folder, so the text is made at its key
+            if let Some((field, rule)) = value::validate(&self.schema, e, &fields).into_iter().next() {
+                return Err(Error::Invalid { key: shown.to_string(), field, rule });
+            }
             self.check_unique(e, shown, &fields, None)?;
             self.check_refs(e, shown, &fields, None)?;
             match key {
@@ -520,6 +524,7 @@ impl Store {
                     if self.key_taken(e, k)? {
                         return Err(invalid(k, &e.key_name, "unique"));
                     }
+                    let text = self.render(e, k, &fields)?;
                     let (_, p) = self.path_of(e, k)?;
                     if !fsio::create_new(&self.root, &p, text.as_bytes())? {
                         return Err(invalid(k, &e.key_name, "unique"));
@@ -532,6 +537,7 @@ impl Store {
                     loop {
                         let k = key::new_timekey(SystemTime::now(), after.as_deref())
                             .map_err(|err| Error::io(&self.root, "random", std::io::Error::other(err.to_string())))?;
+                        let text = self.render(e, &k, &fields)?;
                         let (_, p) = self.path_of(e, &k)?;
                         // a taken key is drawn again, after it (§5)
                         if fsio::create_new(&self.root, &p, text.as_bytes())? {

@@ -84,9 +84,10 @@ fn run(root: &Path, n: usize) -> Result<(), Box<dyn std::error::Error>> {
         f.insert("author".into(), s(authors[i % 4]));
         f.insert("tags".into(), Value::List(tags[i % 3].iter().map(|t| s(t)).collect()));
         f.insert("body".into(), Value::Str(format!("Post {i}, written after post {}.", i - 1)));
-        let p = root.join(post.file.path_of(&k).ok_or("no path")?);
+        let rel = post.file.path_of(&k).ok_or("no path")?;
+        let p = root.join(&rel);
         std::fs::create_dir_all(p.parent().ok_or("no folder")?)?;
-        std::fs::write(&p, record::emit(&post, &f))?;
+        std::fs::write(&p, record::emit(&post, &rel, &f))?;
         if i % 1000 == 0 {
             commented.push(k.clone());
         }
@@ -218,9 +219,10 @@ fn run(root: &Path, n: usize) -> Result<(), Box<dyn std::error::Error>> {
         for (name, v) in [("board", "notice"), ("state", "draft"), ("author", "hand"), ("title", "by hand")] {
             f.insert(name.into(), s(v));
         }
-        let p = root.join(post.file.path_of(&k).expect("path"));
+        let rel = post.file.path_of(&k).expect("path");
+        let p = root.join(&rel);
         std::fs::create_dir_all(p.parent().expect("folder")).expect("folder");
-        std::fs::write(&p, record::emit(&post, &f)).expect("write");
+        std::fs::write(&p, record::emit(&post, &rel, &f)).expect("write");
         let st = open();
         assert_eq!(st.count("post", &[("author".into(), flowmark::Pred::In(vec![s("hand")]))]).expect("count"), i);
     });

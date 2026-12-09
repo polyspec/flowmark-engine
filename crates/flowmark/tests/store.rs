@@ -437,9 +437,10 @@ fn a_large_index_pages_and_counts_as_one_pass() {
             f.insert("points".into(), Value::Int((i % 5) as i64));
         }
         let key = format!("K{i:05}");
-        let p = root.join(task.file.path_of(&key).unwrap());
+        let rel = task.file.path_of(&key).unwrap();
+        let p = root.join(&rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
-        fs::write(p, record::emit(&task, &f)).unwrap();
+        fs::write(p, record::emit(&task, &rel, &f)).unwrap();
     }
     // a watched store: its calls read the index in memory, not 20,000 stats each
     let root = fs::canonicalize(root).unwrap();
@@ -508,7 +509,8 @@ fn filtered_reads_by_the_value_index_equal_a_full_check() {
         f.insert("tags".into(), Value::List(tags));
         let task = st.schema.entity("task").unwrap();
         let key = format!("K{i:03}");
-        fs::write(root.join(task.file.path_of(&key).unwrap()), flowmark::record::emit(task, &f)).unwrap();
+        let rel = task.file.path_of(&key).unwrap();
+        fs::write(root.join(&rel), flowmark::record::emit(task, &rel, &f)).unwrap();
     }
     watch.cache.sync(&root).unwrap();
     let filters: Vec<Vec<(String, Pred)>> = vec![

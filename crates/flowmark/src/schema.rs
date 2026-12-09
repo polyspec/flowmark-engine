@@ -46,6 +46,8 @@ pub enum Rule {
     HeadingTwice,
     BodyTwice,
     SectionTwice,
+    /// A section titled as the references' section (`## Links`, §11).
+    SectionReserved,
     /// The file template does not name only the key, or does not end in `{key}.md` under a plain folder.
     Template,
     /// Two entities keep their records in one folder.
@@ -103,6 +105,7 @@ impl Rule {
             HeadingTwice => "heading_twice",
             BodyTwice => "body_twice",
             SectionTwice => "section_twice",
+            SectionReserved => "section_reserved",
             Template => "template",
             FolderShared => "folder_shared",
             StateTitle => "state_title",
@@ -189,6 +192,8 @@ pub struct Field {
     /// States in which the field must have a value (§4.5).
     pub required_in: Vec<String>,
     pub line: usize,
+    /// For a reference: the target entity's file template, from which its link's path is made (§11).
+    pub target_file: Option<Template>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -543,6 +548,7 @@ fn parse_er(text: &str, first_line: usize) -> Result<Vec<Entity>, SchemaError> {
             drop: false,
             required_in: Vec::new(),
             line: n,
+            target_file: None,
         };
         let mut one_of = None;
         for (word, arg) in clauses(comment.as_deref().unwrap_or(""), n, col, ATTR_CLAUSES)? {
@@ -613,6 +619,7 @@ fn parse_er(text: &str, first_line: usize) -> Result<Vec<Entity>, SchemaError> {
             drop: false,
             required_in: Vec::new(),
             line: r.line,
+            target_file: None,
         };
         for (word, arg) in clauses(r.clauses.as_deref().unwrap_or(""), r.line, r.col, &["was", "drop"])? {
             match word {
@@ -624,7 +631,19 @@ fn parse_er(text: &str, first_line: usize) -> Result<Vec<Entity>, SchemaError> {
             e.fields.push(f);
         }
     }
+    let files: HashMap<String, Template> = entities.iter().map(|e| (e.name.clone(), e.file.clone())).collect();
     for e in &mut entities {
+        for f in &mut e.fields {
+            if let Type::Ref(t) = &f.ty {
+                f.target_file = files.get(t).cloned();
+            }
+        }
+    }
+    for e in &mut entities {
+        // the references' section: no field takes its title
+        if let Some(f) = e.fields.iter().find(|f| f.place == Place::Section(crate::record::LINKS.to_string())) {
+            return err(f.line, 1, Rule::SectionReserved, crate::record::LINKS);
+        }
         e.fields.sort_by_key(|f| (matches!(f.ty, Type::Ref(_)), f.line));
         let mut seen = HashSet::from([e.key_name.as_str()]);
         for f in &e.fields {

@@ -2,8 +2,11 @@
 //! `emit(parse(s)) == s` for every file in the standard form (K5); a file in another form whose meaning is clear is
 //! read, and `check` reports that its form is not the standard one.
 
-use crate::schema::{Entity, Place};
+use crate::schema::{Entity, Field, Place, Type};
 use crate::value::{self, Fields, Value};
+
+/// The title of the section that holds a record's references, one link a line (§11).
+pub const LINKS: &str = "Links";
 
 /// Why a record file cannot be read: the 1-based line and column, and a rule code.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +77,8 @@ pub fn parse(e: &Entity, text: &str) -> Result<Fields, Malformed> {
     };
     // the lines before the first section, then each section: (field, its first line index)
     let mut pre: Vec<(usize, &str)> = Vec::new();
+    let refs = e.fields.iter().any(|f| matches!(f.ty, Type::Ref(_)));
+    let mut links: Option<Vec<(usize, &str)>> = None;
     let mut cur: Option<(String, Vec<&str>)> = None;
     let mut open: Option<(u8, usize)> = None;
     let mut done = Vec::new();
@@ -89,6 +94,21 @@ pub fn parse(e: &Entity, text: &str) -> Result<Fields, Malformed> {
         if open.is_none()
             && let Some(title) = l.strip_prefix("## ")
         {
+            if title == LINKS && refs {
+                if links.is_some() {
+                    return bad(n, 1, "section_twice");
+                }
+                if let Some((c, buf)) = cur.take() {
+                    fields.insert(c.clone(), Value::Str(trimmed(&buf).unwrap_or_default()));
+                    done.push(c);
+                }
+                links = Some(Vec::new());
+                continue;
+            }
+            if links.is_some() {
+                // the references' section is the last
+                return bad(n, 1, "links_not_last");
+            }
             let Some(name) = section(title) else { return bad(n, 1, "undeclared_section") };
             if fields.contains_key(&name) || cur.as_ref().is_some_and(|(c, _)| *c == name) || done.contains(&name) {
                 return bad(n, 1, "section_twice");
@@ -100,13 +120,34 @@ pub fn parse(e: &Entity, text: &str) -> Result<Fields, Malformed> {
             cur = Some((name, Vec::new()));
             continue;
         }
-        match &mut cur {
-            Some((_, buf)) => buf.push(l),
-            None => pre.push((n, l)),
+        match (&mut links, &mut cur) {
+            (Some(ls), _) => ls.push((n, l)),
+            (None, Some((_, buf))) => buf.push(l),
+            (None, None) => pre.push((n, l)),
         }
     }
     if let Some((c, buf)) = cur.take() {
         fields.insert(c, Value::Str(trimmed(&buf).unwrap_or_default()));
+    }
+    for (n, l) in links.unwrap_or_default() {
+        if l.trim().is_empty() {
+            continue;
+        }
+        let (name, key) = link_line(l).ok_or(Malformed { line: n, col: 1, rule: "link_line" })?;
+        let Some(f) = e.field(name).filter(|f| matches!(f.ty, Type::Ref(_))) else {
+            return bad(n, 3, "undeclared_field");
+        };
+        let key = key.map_err(|rule| Malformed { line: n, col: name.len() + 5, rule })?;
+        match fields.get_mut(name) {
+            Some(Value::List(items)) if f.list => items.push(Value::Str(key)),
+            Some(_) => return bad(n, 1, "field_twice"),
+            None if f.list => {
+                fields.insert(name.to_string(), Value::List(vec![Value::Str(key)]));
+            }
+            None => {
+                fields.insert(name.to_string(), Value::Str(key));
+            }
+        }
     }
     let mut rest: &[(usize, &str)] = &pre;
     if let Some(h) = heading {
@@ -133,13 +174,14 @@ pub fn parse(e: &Entity, text: &str) -> Result<Fields, Malformed> {
     Ok(fields)
 }
 
-/// Write a record in the standard form: LF line ends, one blank line between blocks, one newline at the end.
-pub fn emit(e: &Entity, fields: &Fields) -> String {
+/// Write a record in the standard form: LF line ends, one blank line between blocks, one newline at the end. `path`
+/// is the record's own path from the store root (`/` separated), from which its references' links are made.
+pub fn emit(e: &Entity, path: &str, fields: &Fields) -> String {
     let mut blocks = Vec::new();
     let front: Vec<String> = e
         .fields
         .iter()
-        .filter(|f| f.place == Place::Front)
+        .filter(|f| f.place == Place::Front && !matches!(f.ty, Type::Ref(_)))
         .filter_map(|f| match fields.get(&f.name)? {
             Value::List(x) if x.is_empty() => None,
             v => Some(format!("{}: {}", f.name, value::emit_front(&f.ty, v))),
@@ -172,7 +214,48 @@ pub fn emit(e: &Entity, fields: &Fields) -> String {
             blocks.push(if t.is_empty() { format!("## {title}") } else { format!("## {title}\n\n{t}") });
         }
     }
+    let links: Vec<String> = e
+        .fields
+        .iter()
+        .filter(|f| matches!(f.ty, Type::Ref(_)))
+        .flat_map(|f| {
+            let keys: Vec<&str> = match fields.get(&f.name) {
+                Some(Value::Str(k)) => vec![k.as_str()],
+                Some(Value::List(items)) => {
+                    items.iter().filter_map(|v| if let Value::Str(k) = v { Some(k.as_str()) } else { None }).collect()
+                }
+                _ => Vec::new(),
+            };
+            keys.into_iter().map(move |k| format!("- {}: [{k}]({})", f.name, link_target(f, path, k)))
+        })
+        .collect();
+    if !links.is_empty() {
+        blocks.push(format!("## {LINKS}\n\n{}", links.join("\n")));
+    }
     if blocks.is_empty() { String::new() } else { blocks.join("\n\n") + "\n" }
+}
+
+/// The link of a reference to `key` from the record at `path`: the target's path relative to the record's folder,
+/// in `<…>` when it holds a space or a parenthesis. A target whose template cannot place the key (a slice past its
+/// end) is linked by the key alone, which `check` reports.
+pub fn link_target(f: &Field, path: &str, key: &str) -> String {
+    let Some(target) = f.target_file.as_ref().and_then(|t| t.path_of(key)) else { return format!("{key}.md") };
+    let rel = link_from(path, &format!("/{target}"));
+    if rel.contains([' ', '(', ')', '<', '>']) { format!("<{rel}>") } else { rel }
+}
+
+/// One line of the references' section, `- field: [key](path)`: the field and the key, or the rule the line
+/// breaks. The key is the link target's file name; the label is the same key (§11).
+fn link_line(l: &str) -> Option<(&str, Result<String, &'static str>)> {
+    let rest = l.strip_prefix("- ")?;
+    let (name, link) = rest.split_once(": ")?;
+    let label = link.strip_prefix('[')?;
+    let (label, target) = label.split_once("](")?;
+    let target = target.strip_suffix(')')?;
+    let target = target.strip_prefix('<').and_then(|t| t.strip_suffix('>')).unwrap_or(target);
+    let file = target.rsplit('/').next().unwrap_or(target);
+    let Some(key) = file.strip_suffix(".md").filter(|k| !k.is_empty()) else { return Some((name, Err("link_path"))) };
+    Some((name, if key == label { Ok(key.to_string()) } else { Err("link_label") }))
 }
 
 /// The relative links of a text (§6): markdown links whose target is neither root-relative (`/…`), a fragment

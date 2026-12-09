@@ -182,7 +182,7 @@ fn plan_entity(s: &Store, old_schema: &Schema, oe: &Entity, ne: &Entity, plan: &
             plan.refusals.push(refusal(&ne.name, &key, "", "key_template"));
             continue;
         };
-        let new_text = record::emit(ne, &new);
+        let new_text = record::emit(ne, &to, &new);
         if to != rel {
             let linked = ne.fields.iter().any(|f| {
                 matches!(f.place, Place::Section(_) | Place::Body)

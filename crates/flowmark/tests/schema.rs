@@ -293,6 +293,6 @@ fn readme_examples_parse() {
     let task = schema.entity("task").unwrap();
     let record = doc.split("```markdown\n").nth(1).and_then(|b| b.split("```").next()).unwrap();
     let fields = flowmark::record::parse(task, record).unwrap();
-    assert_eq!(flowmark::record::emit(task, &fields), record);
+    assert_eq!(flowmark::record::emit(task, "tasks/T1.md", &fields), record);
     assert!(flowmark::value::validate(&schema, task, &fields).is_empty());
 }
