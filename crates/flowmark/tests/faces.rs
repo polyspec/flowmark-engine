@@ -54,6 +54,14 @@ fn every_operation_through_the_cli() {
     cli(root, &["insert", "task", r#"{"title":"Child","parent":"T1"}"#, "--key", "T2"]);
     let (out, code) = cli(root, &["list", "task", "--where", r#"{"parent":"T1"}"#]);
     assert_eq!((code, out["records"][0]["key"].as_str(), out["has_more"].as_bool()), (0, Some("T2"), Some(false)));
+    let (out, code) = cli(root, &["links", "task", "T2"]);
+    assert_eq!((code, out), (0, json!([{ "field": "parent", "entity": "task", "key": "T1", "exists": true }])));
+    let (out, code) = cli(root, &["referrers", "task", "T1"]);
+    assert_eq!((code, out), (0, json!([{ "entity": "task", "key": "T2", "field": "parent" }])));
+    let (out, code) = cli(root, &["tree", "task", "T1", "parent"]);
+    assert_eq!((code, out), (0, json!([{ "key": "T2", "depth": 1 }])));
+    let (out, code) = cli(root, &["tree", "task", "T1"]);
+    assert_eq!((code, out["error"]["code"].as_str()), (2, Some("argument")));
     let (out, code) = cli(root, &["count", "task"]);
     assert_eq!((code, out), (0, json!({ "count": 2 })));
     let (out, _) = cli(root, &["count", "task", "--where", r#"{"parent":"T1"}"#]);
