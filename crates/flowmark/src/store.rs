@@ -19,6 +19,23 @@ use crate::value::{self, Fields, Value};
 
 pub const PLAN: &str = "migrate.json";
 
+/// The file at the store root that lists the problems the engine could not settle (`write_problems`).
+pub const PROBLEMS: &str = "PROBLEMS.md";
+
+/// `text` with its Links section (from its `## Links` line to the end) taken from `standard`, the record's standard
+/// form; `None` when either has no Links section, or `text` has CR line ends, which a section in LF would mix.
+fn with_links(text: &str, standard: &str) -> Option<String> {
+    let start = |t: &str| {
+        let head = format!("## {}\n", record::LINKS);
+        if t.starts_with(&head) { Some(0) } else { t.find(&format!("\n{head}")).map(|i| i + 1) }
+    };
+    if text.contains('\r') {
+        return None;
+    }
+    let (a, b) = (start(text)?, start(standard)?);
+    Some(format!("{}{}", &text[..a], &standard[b..]))
+}
+
 /// A link that `settle_links` wrote again: the record, its reference field, the old and the new key of the target,
 /// and how the rename was known (`"id"` or `"hash"`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -292,48 +309,45 @@ impl Store {
     /// (`EntityIndex::settle_moves`); nothing is guessed. A link already right is not written, so a second call
     /// changes nothing. Says what it wrote.
     pub fn settle_links(&self) -> Result<Vec<Relink>> {
-        let mut found = Vec::new();
-        for t in &self.schema.entities {
-            let linked =
-                self.schema.entities.iter().any(|x| x.fields.iter().any(|f| f.ty == Type::Ref(t.name.clone())));
-            if !linked {
-                continue;
-            }
-            let renames: Vec<(String, String, &'static str)> = match self.cache.as_deref() {
-                Some(c) => c.take_renames(&self.root, t)?,
+        // what each entity's index saw since the last settle
+        let mut taken: Vec<(&Entity, index::Taken)> = Vec::new();
+        for e in &self.schema.entities {
+            let t = match self.cache.as_deref() {
+                Some(c) => c.take_moves(&self.root, e)?,
                 None => {
-                    let ix = index::current(&self.root, t, None)?;
-                    ix.moves
-                        .renamed
-                        .iter()
-                        .cloned()
-                        .zip(ix.moves.by.iter().copied())
-                        .map(|((a, b), by)| (a, b, by))
-                        .collect()
+                    let mut ix = index::current(&self.root, e, None)?;
+                    let t = ix.moves.take();
+                    if !t.renamed.is_empty() {
+                        let _ = index::save(&self.root, e, &ix);
+                    }
+                    t
                 }
             };
-            for r in renames {
-                found.push((t, r));
-            }
+            taken.push((e, t));
         }
-        if found.is_empty() {
+        let refs_to = |t: &Entity| {
+            self.schema.entities.iter().any(|x| x.fields.iter().any(|f| f.ty == Type::Ref(t.name.clone())))
+        };
+        let has_refs = |x: &Entity| x.fields.iter().any(|f| matches!(f.ty, Type::Ref(_)));
+        let work = taken.iter().any(|(e, t)| {
+            (refs_to(e) && (!t.renamed.is_empty() || !t.history.is_empty())) || (has_refs(e) && !t.changed.is_empty())
+        });
+        let touched = taken.iter().any(|(_, t)| !t.changed.is_empty());
+        if !work && !touched {
             return Ok(Vec::new());
         }
         self.locked(|| {
             let mut out = Vec::new();
-            // every rename of a target entity at once: a swap (A to B and B to A) moves each link once
-            let mut targets: Vec<&Entity> = Vec::new();
-            for (t, _) in &found {
-                if !targets.iter().any(|x| x.name == t.name) {
-                    targets.push(t);
+            for (t, tk) in taken.iter().filter(|(t, _)| refs_to(t)) {
+                // the renames found now, and the older ones a link may still name (a stale editor buffer)
+                let mut map: HashMap<&str, (&str, &'static str)> =
+                    tk.history.iter().map(|(o, n)| (o.as_str(), (n.as_str(), "history"))).collect();
+                for (old, new, by) in &tk.renamed {
+                    map.insert(old.as_str(), (new.as_str(), *by));
                 }
-            }
-            for t in targets {
-                let map: HashMap<&str, (&str, &'static str)> = found
-                    .iter()
-                    .filter(|(x, _)| x.name == t.name)
-                    .map(|(_, (old, new, by))| (old.as_str(), (new.as_str(), *by)))
-                    .collect();
+                if map.is_empty() {
+                    continue;
+                }
                 for x in &self.schema.entities {
                     for f in x.fields.iter().filter(|f| f.ty == Type::Ref(t.name.clone())) {
                         let mut keys: Vec<String> = self.with_index_now(x, |ix| {
@@ -345,7 +359,13 @@ impl Store {
                         keys.sort();
                         keys.dedup();
                         for k in keys {
-                            let Some((rel, text)) = self.read_text(x, &k)? else { continue };
+                            // a file whose name is no key of the entity is `check`'s to report
+                            let Some((rel, text)) = (match self.read_text(x, &k) {
+                                Err(Error::Invalid { .. }) => None,
+                                r => r?,
+                            }) else {
+                                continue;
+                            };
                             let Ok(mut fields) = record::parse(x, &text) else { continue };
                             let Some(v) = fields.get_mut(&f.name) else { continue };
                             let mut moved = Vec::new();
@@ -366,7 +386,8 @@ impl Store {
                                 }
                                 _ => continue,
                             }
-                            let text2 = record::emit(x, &rel, &fields);
+                            let text2 = with_links(&text, &record::emit(x, &rel, &fields))
+                                .unwrap_or_else(|| record::emit(x, &rel, &fields));
                             if text2 != text {
                                 fsio::replace(&self.root, &self.root.join(&rel), text2.as_bytes())?;
                                 for (from, to, by) in moved {
@@ -384,8 +405,108 @@ impl Store {
                     }
                 }
             }
+            // the Links section is the engine's (§11): a changed file whose links are not the ones its keys make
+            // has that section written again, and the rest of the file is left as the person wrote it
+            for (x, tk) in taken.iter().filter(|(x, _)| has_refs(x)) {
+                let mut keys = tk.changed.clone();
+                keys.sort();
+                keys.dedup();
+                for k in keys {
+                    // a file whose name is no key of the entity is `check`'s to report
+                    let Some((rel, text)) = (match self.read_text(x, &k) {
+                        Err(Error::Invalid { .. }) => None,
+                        r => r?,
+                    }) else {
+                        continue;
+                    };
+                    let Ok(fields) = record::parse(x, &text) else { continue };
+                    let Some(text2) = with_links(&text, &record::emit(x, &rel, &fields)) else { continue };
+                    if text2 != text {
+                        fsio::replace(&self.root, &self.root.join(&rel), text2.as_bytes())?;
+                    }
+                }
+            }
+            if touched || !out.is_empty() {
+                self.write_problems()?;
+            }
             Ok(out)
         })
+    }
+
+    /// Write `PROBLEMS.md` at the store root (§11): what the engine found and could not settle itself, each with
+    /// its file, as a link, and how to fix it. Computed from the indexes alone; removed when there is nothing to
+    /// say, so that the file being there is the signal; written only when its content changes.
+    fn write_problems(&self) -> Result<()> {
+        let mut rows: Vec<(String, &str, String, &str)> = Vec::new();
+        let mut keys: HashMap<&str, index::EntityIndex> = HashMap::new();
+        for e in &self.schema.entities {
+            keys.insert(e.name.as_str(), self.with_index_now(e, index::EntityIndex::clone)?);
+        }
+        for e in &self.schema.entities {
+            let ix = &keys[e.name.as_str()];
+            for p in &ix.symlinks {
+                rows.push((p.clone(), "symlink", String::new(), "replace the link by the file, or remove it"));
+            }
+            for (k, p) in &ix.duplicates {
+                rows.push((
+                    p.clone(),
+                    "duplicate key",
+                    format!("`{k}` is held by another file too"),
+                    "rename or remove one of the files",
+                ));
+            }
+            for (k, x) in &ix.entries {
+                if let Err(m) = &x.front {
+                    rows.push((
+                        x.path.clone(),
+                        "unreadable",
+                        format!("line {}, col {}: `{}`", m.line, m.col, m.rule),
+                        "fix the file as the rule says",
+                    ));
+                }
+                if let Some(want) = e.file.path_of(k).filter(|w| *w != x.path) {
+                    rows.push((x.path.clone(), "misplaced", format!("its place is `{want}`"), "move the file there"));
+                }
+            }
+            for f in e.fields.iter() {
+                let Type::Ref(t) = &f.ty else { continue };
+                let Some(target) = keys.get(t.as_str()) else { continue };
+                for (to, from) in ix.lookup.refs.get(&f.name).into_iter().flatten() {
+                    if target.entries.contains_key(to) {
+                        continue;
+                    }
+                    for k in from {
+                        let path = ix.entries.get(k).map_or_else(String::new, |x| x.path.clone());
+                        rows.push((
+                            path,
+                            "dangling link",
+                            format!("`{}` → {t} `{to}`, which no file holds", f.name),
+                            "point it at a record that exists, or restore the record",
+                        ));
+                    }
+                }
+            }
+        }
+        let p = self.root.join(PROBLEMS);
+        if rows.is_empty() {
+            return match fs::remove_file(&p) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(Error::io(&p, "remove", err)),
+                _ => Ok(()),
+            };
+        }
+        rows.sort();
+        let mut text = String::from(
+            "# Problems\n\nflowmark found these in the store and could not settle them itself. It writes this file, and \
+             removes it when nothing is left.\n\n| file | problem | detail | fix |\n|---|---|---|---|\n",
+        );
+        for (path, what, detail, fix) in rows {
+            let link = if path.contains([' ', '(', ')']) { format!("<{path}>") } else { path.clone() };
+            text.push_str(&format!("| [{path}]({link}) | {what} | {detail} | {fix} |\n"));
+        }
+        if fs::read_to_string(&p).ok().as_deref() != Some(text.as_str()) {
+            fsio::replace(&self.root, &p, text.as_bytes())?;
+        }
+        Ok(())
     }
 
     /// The index for a read, as of the last `caught_up`: a watched store answers from its notification-fed cache.

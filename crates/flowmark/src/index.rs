@@ -61,6 +61,35 @@ pub struct Moves {
     pub renamed: Vec<(String, String)>,
     /// How each rename was known: `"id"` (the file's identity) or `"hash"` (its content), as `renamed` is.
     pub by: Vec<&'static str>,
+    /// The keys whose file was read again, came or went since they were last taken: the files whose Links section
+    /// the store reads again, and whether the problems may have changed.
+    pub changed: Vec<String>,
+    /// Every rename found, old key → its latest key, kept with the saved index: a link that an editor's stale
+    /// buffer writes back to an old key is followed to the record's key now. An old key that a file holds again
+    /// leaves it.
+    pub history: BTreeMap<String, String>,
+}
+
+/// What `Cache::take_moves` hands the store for an entity.
+#[derive(Debug, Clone, Default)]
+pub struct Taken {
+    /// `(old key, new key, how it was known)`.
+    pub renamed: Vec<(String, String, &'static str)>,
+    pub history: BTreeMap<String, String>,
+    pub changed: Vec<String>,
+}
+
+impl Moves {
+    /// Hand out what was found, keeping the history.
+    pub fn take(&mut self) -> Taken {
+        let r = std::mem::take(&mut self.renamed);
+        let by = std::mem::take(&mut self.by);
+        Taken {
+            renamed: r.into_iter().zip(by).map(|((a, b), by)| (a, b, by)).collect(),
+            history: self.history.clone(),
+            changed: std::mem::take(&mut self.changed),
+        }
+    }
 }
 
 impl PartialEq for Moves {
@@ -166,6 +195,7 @@ impl EntityIndex {
     /// Put `entry` under `key`, returning the entry it replaces.
     pub fn put(&mut self, e: &Entity, key: String, entry: Entry) -> Option<Entry> {
         let old = self.remove(e, &key);
+        self.moves.changed.push(key.clone());
         match &old {
             None => self.moves.came.push(key.clone()),
             // the key's file is another file now (a save that writes a new file, or another file renamed onto it):
@@ -184,6 +214,7 @@ impl EntityIndex {
     /// Take the entry of a key whose file is gone.
     pub fn take(&mut self, e: &Entity, key: &str) -> Option<Entry> {
         let old = self.remove(e, key)?;
+        self.moves.changed.push(key.to_string());
         self.moves.gone.push((key.to_string(), old.clone()));
         Some(old)
     }
@@ -230,6 +261,16 @@ impl EntityIndex {
                 self.moves.by.push(by);
             }
         }
+        for (old, new) in self.moves.renamed.clone() {
+            for v in self.moves.history.values_mut() {
+                if *v == old {
+                    *v = new.clone();
+                }
+            }
+            self.moves.history.insert(old, new);
+        }
+        let entries = &self.entries;
+        self.moves.history.retain(|o, n| !entries.contains_key(o) && o != n);
     }
 
     /// The greatest rank any record holds.
@@ -314,10 +355,14 @@ pub fn refresh(root: &Path, e: &Entity, old: Option<EntityIndex>) -> Result<(Ent
     let hash = schema_hash(e);
     // the old index is changed in place only when it holds no duplicate: which file of a key is the record then
     // depends on the order of the walk, which a scan from nothing settles
+    let history = old.as_ref().map(|o| o.moves.history.clone()).unwrap_or_default();
     let old = old.filter(|o| o.schema_hash == hash && o.duplicates.is_empty());
     let mut stale = old.is_none();
+    // a scan from nothing has nothing to compare with: what it finds came from no change
+    let fresh = old.is_none();
     let old_scanned = old.as_ref().map_or(0, |o| o.scanned_ns);
     let mut ix = old.unwrap_or_else(|| EntityIndex { schema_hash: hash, ..Default::default() });
+    ix.moves.history = history;
     ix.scanned_ns = now_ns();
     let (found, mut symlinks) = fsio::walk_stat(root, e.file.folder())?;
     symlinks.sort();
@@ -378,6 +423,9 @@ pub fn refresh(root: &Path, e: &Entity, old: Option<EntityIndex>) -> Result<(Ent
             ix.take(e, &k);
         }
     }
+    if fresh {
+        ix.moves = Moves { history: std::mem::take(&mut ix.moves.history), ..Default::default() };
+    }
     ix.settle_moves();
     Ok((ix, stale))
 }
@@ -387,7 +435,7 @@ fn index_path(root: &Path, e: &Entity) -> PathBuf {
 }
 
 /// The first bytes of an index file and the version of its layout.
-const MAGIC: &[u8; 8] = b"FMIX\0\0\0\x02";
+const MAGIC: &[u8; 8] = b"FMIX\0\0\0\x03";
 
 /// The index file: a flat binary layout, written and read in one pass (JSON took 180 ms to write and 145 ms to
 /// read for 100,000 records). Integers are little-endian; a string is its length (u32) and its UTF-8 bytes.
@@ -539,6 +587,11 @@ fn to_disk(e: &Entity, ix: &EntityIndex) -> Vec<u8> {
         o.str(k);
         o.str(p);
     }
+    o.u32(ix.moves.history.len());
+    for (a, b) in &ix.moves.history {
+        o.str(a);
+        o.str(b);
+    }
     o.u32(ix.symlinks.len());
     for p in &ix.symlinks {
         o.str(p);
@@ -609,6 +662,10 @@ fn from_disk(e: &Entity, bytes: &[u8]) -> Option<EntityIndex> {
     ix.moves = Moves::default();
     for _ in 0..i.u32()? {
         ix.duplicates.push((i.str()?.to_string(), i.str()?.to_string()));
+    }
+    for _ in 0..i.u32()? {
+        let (a, b) = (i.str()?.to_string(), i.str()?.to_string());
+        ix.moves.history.insert(a, b);
     }
     for _ in 0..i.u32()? {
         ix.symlinks.push(i.str()?.to_string());
@@ -831,11 +888,14 @@ impl Cache {
 
     /// The renames the index of `e` found since they were last taken (`Moves::renamed`), with how each was known,
     /// after the notified paths are applied.
-    pub fn take_renames(&self, root: &Path, e: &Entity) -> Result<Vec<(String, String, &'static str)>> {
+    pub fn take_moves(&self, root: &Path, e: &Entity) -> Result<Taken> {
         self.with_mut(root, e, |ix| {
-            let r = std::mem::take(&mut ix.moves.renamed);
-            let by = std::mem::take(&mut ix.moves.by);
-            r.into_iter().zip(by).map(|((a, b), by)| (a, b, by)).collect()
+            let t = ix.moves.take();
+            // the history is kept with the saved index, so that a process that starts after a rename has it
+            if !t.renamed.is_empty() {
+                let _ = save(root, e, ix);
+            }
+            t
         })
     }
 

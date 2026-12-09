@@ -26,6 +26,7 @@ struct Row {
     second: usize,
     unchanged: bool,
     problems: String,
+    file: String,
 }
 
 /// The link field of `T2`, as its file says it.
@@ -105,7 +106,9 @@ fn run_then(case: &'static str, watched: bool, hand: impl FnOnce(&Path), after: 
         p.sort();
         p.join(", ")
     });
+    let file = problems_file(&root);
     Row {
+        file,
         case,
         mode: if watched { "watched" } else { "no watch" },
         link: parent_of(&root),
@@ -113,6 +116,22 @@ fn run_then(case: &'static str, watched: bool, hand: impl FnOnce(&Path), after: 
         second: second.len() + third.len(),
         unchanged: before == after,
         problems: problems.unwrap_or_else(|e| format!("check failed: {e}")),
+    }
+}
+
+/// What `PROBLEMS.md` says, one `problem: file` per row, or `(none)` when there is no such file.
+fn problems_file(root: &Path) -> String {
+    match fs::read_to_string(root.join("PROBLEMS.md")) {
+        Err(_) => "(none)".into(),
+        Ok(t) => t
+            .lines()
+            .filter(|l| l.starts_with("| ["))
+            .map(|l| {
+                let c: Vec<&str> = l.split(" | ").collect();
+                format!("{}: {}", c[1], c[0].trim_start_matches("| [").split(']').next().unwrap_or(""))
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
     }
 }
 
@@ -186,15 +205,15 @@ fn hand_edits_and_links() {
     rows.push(stale_buffer());
     rows.push(many_at_once(500));
     let mut table = format!(
-        "### hand edits and links: {} {}\n\n| case | mode | T2's link after | relinked | 2nd/3rd settle wrote | files unchanged | check |\n|---|---|---|---|---:|---|---|\n",
+        "### hand edits and links: {} {}\n\n| case | mode | T2's link after | relinked | 2nd/3rd settle wrote | files unchanged | check | PROBLEMS.md |\n|---|---|---|---|---:|---|---|---|\n",
         std::env::consts::OS,
         std::env::consts::ARCH
     );
     for r in &rows {
         writeln!(
             table,
-            "| {} | {} | `{}` | {} | {} | {} | {} |",
-            r.case, r.mode, r.link, r.relinks, r.second, r.unchanged, r.problems
+            "| {} | {} | `{}` | {} | {} | {} | {} | {} |",
+            r.case, r.mode, r.link, r.relinks, r.second, r.unchanged, r.problems, r.file
         )
         .unwrap();
     }
@@ -267,5 +286,6 @@ fn many_at_once(n: usize) -> Row {
         second: second.len(),
         unchanged: before == after,
         problems: st.check().map(|r| format!("{} problems", r.problems.len())).unwrap_or_default(),
+        file: problems_file(&root),
     }
 }
