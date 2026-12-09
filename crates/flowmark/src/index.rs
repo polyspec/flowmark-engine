@@ -27,6 +27,10 @@ pub struct Entry {
     pub size: u64,
     pub mtime_ns: u128,
     pub hash: u64,
+    /// The file's identity on its volume (inode and device, or the Windows file index and volume), read when the
+    /// file is read: it stays when the file is renamed or moved on its volume, so a file renamed by hand is known as
+    /// the same record. `None` where the file system gives none.
+    pub id: Option<file_id::FileId>,
     /// The frontmatter values, or why the file cannot be read.
     pub front: std::result::Result<Fields, Malformed>,
 }
@@ -201,7 +205,8 @@ fn read_entry(root: &Path, e: &Entity, rel: &str) -> Result<Option<Entry>> {
         Ok(t) => front_of(e, t),
         Err(u) => Err(Malformed { line: 1, col: u.valid_up_to() + 1, rule: "utf8" }),
     };
-    Ok(Some(Entry { path: rel.to_string(), size, mtime_ns, hash: fnv(&bytes), front }))
+    let id = file_id::get_file_id(&p).ok();
+    Ok(Some(Entry { path: rel.to_string(), size, mtime_ns, hash: fnv(&bytes), id, front }))
 }
 
 fn insert(ix: &mut EntityIndex, e: &Entity, key: String, entry: Entry) {
@@ -305,7 +310,7 @@ fn index_path(root: &Path, e: &Entity) -> PathBuf {
 }
 
 /// The first bytes of an index file and the version of its layout.
-const MAGIC: &[u8; 8] = b"FMIX\0\0\0\x01";
+const MAGIC: &[u8; 8] = b"FMIX\0\0\0\x02";
 
 /// The index file: a flat binary layout, written and read in one pass (JSON took 180 ms to write and 145 ms to
 /// read for 100,000 records). Integers are little-endian; a string is its length (u32) and its UTF-8 bytes.
@@ -416,6 +421,24 @@ fn to_disk(e: &Entity, ix: &EntityIndex) -> Vec<u8> {
         o.u64(x.size);
         o.u128(x.mtime_ns);
         o.u64(x.hash);
+        match x.id {
+            None => o.u8(0),
+            Some(file_id::FileId::Inode { device_id, inode_number }) => {
+                o.u8(1);
+                o.u64(device_id);
+                o.u64(inode_number);
+            }
+            Some(file_id::FileId::LowRes { volume_serial_number, file_index }) => {
+                o.u8(2);
+                o.u64(u64::from(volume_serial_number));
+                o.u64(file_index);
+            }
+            Some(file_id::FileId::HighRes { volume_serial_number, file_id }) => {
+                o.u8(3);
+                o.u64(volume_serial_number);
+                o.u128(file_id);
+            }
+        }
         match &x.front {
             Ok(f) => {
                 o.u8(0);
@@ -463,6 +486,10 @@ fn known_rule(s: &str) -> &'static str {
         "plain",
         "trailing",
         "list",
+        "links_not_last",
+        "link_line",
+        "link_path",
+        "link_label",
     ];
     RULES.iter().find(|r| **r == s).copied().unwrap_or("unknown")
 }
@@ -480,6 +507,13 @@ fn from_disk(e: &Entity, bytes: &[u8]) -> Option<EntityIndex> {
         let key = i.str()?.to_string();
         let path = i.str()?.to_string();
         let (size, mtime_ns, hash) = (i.u64()?, i.u128()?, i.u64()?);
+        let id = match i.u8()? {
+            0 => None,
+            1 => Some(file_id::FileId::new_inode(i.u64()?, i.u64()?)),
+            2 => Some(file_id::FileId::new_low_res(u32::try_from(i.u64()?).ok()?, i.u64()?)),
+            3 => Some(file_id::FileId::new_high_res(i.u64()?, i.u128()?)),
+            _ => return None,
+        };
         let front = match i.u8()? {
             0 => {
                 let mut f = Fields::new();
@@ -492,7 +526,7 @@ fn from_disk(e: &Entity, bytes: &[u8]) -> Option<EntityIndex> {
             1 => Err(Malformed { line: i.u32()?, col: i.u32()?, rule: known_rule(i.str()?) }),
             _ => return None,
         };
-        ix.put(e, key, Entry { path, size, mtime_ns, hash, front });
+        ix.put(e, key, Entry { path, size, mtime_ns, hash, id, front });
     }
     for _ in 0..i.u32()? {
         ix.duplicates.push((i.str()?.to_string(), i.str()?.to_string()));
