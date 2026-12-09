@@ -41,7 +41,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "board"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "flowmark",
  "form_urlencoded",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "flowmark"
-version = "0.0.4"
+version = "0.0.5"
 dependencies = [
  "deunicode",
  "file-id",

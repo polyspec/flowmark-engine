@@ -3,7 +3,7 @@
 Each release is a tag `vX.Y.Z` equal to the workspace version; its notes are its section here, followed by the
 board's timings on each platform (see README, CI and releases).
 
-## Unreleased
+## 0.0.5
 
 - CI can release a tag already pushed (`gh workflow run ci.yml -f tag=vX.Y.Z`): every job runs on the tag's commit
   and the release is built as the workflow on main says; the tag does not move. 0.0.1 and 0.0.2 are released so; such a release
