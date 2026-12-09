@@ -167,8 +167,8 @@ impl Store {
             let entries: Vec<(&String, &crate::index::Entry)> = ix.entries.iter().collect();
             let read = crate::fsio::par_map(&entries, |(_, entry)| {
                 let text = std::fs::read_to_string(self.root.join(&entry.path)).ok()?;
-                Some(record::parse(e, &text).map(|fields| {
-                    let standard = record::emit(e, &entry.path, &fields) == text;
+                Some(record::parse_at(e, &entry.path, &text).map(|fields| {
+                    let standard = self.emit(e, &entry.path, &fields).is_ok_and(|t| t == text);
                     let invalid = value::validate(&self.schema, e, &fields);
                     (fields, standard, invalid)
                 }))
@@ -182,8 +182,9 @@ impl Store {
                 if let Some(other) = lower.insert(k.to_ascii_lowercase(), path) {
                     problems.push(problem("key_case", path, &[("other", other.into())]));
                 }
-                if e.file.path_of(k).as_deref() != Some(path) {
-                    problems.push(problem("misplaced", path, &[("expected", e.file.path_of(k).unwrap_or_default())]));
+                if ix.lookup.misplaced.contains(k) {
+                    let want = entry.front.as_ref().ok().and_then(|f| e.path_for(k, f)).unwrap_or_default();
+                    problems.push(problem("misplaced", path, &[("expected", want)]));
                 }
                 let (fields, standard, invalid) = match read {
                     None => {
@@ -264,7 +265,7 @@ impl Store {
                     for (path, entity, field, now) in &machine_records {
                         let Some(old_text) = texts.get(path) else { continue }; // new since HEAD: not compared
                         let Some(e) = self.schema.entity(entity) else { continue };
-                        let Ok(old) = record::parse(e, old_text) else { continue };
+                        let Ok(old) = record::parse_at(e, path, old_text) else { continue };
                         let Some(Value::Str(was)) = old.get(*field) else { continue };
                         let Some(m) = self.schema.machine(entity, field) else { continue };
                         if was != now && !m.reachable(was).contains(now) {

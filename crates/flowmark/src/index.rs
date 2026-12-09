@@ -153,7 +153,14 @@ impl EntityIndex {
                 s.remove(key);
             }
         };
-        flag(&mut self.lookup.misplaced, e.file.path_of(key).is_some_and(|p| p != entry.path));
+        let place = match &entry.front {
+            Ok(f) => e.path_for(key, f),
+            Err(_) => e.file.path_of(key),
+        };
+        flag(
+            &mut self.lookup.misplaced,
+            place.is_none_or(|p| p != entry.path) && (e.file.owner().is_none() || entry.front.is_ok()),
+        );
         flag(&mut self.lookup.unreadable, entry.front.is_err());
         let Ok(front) = &entry.front else { return };
         let set = |m: &mut HashMap<String, HashMap<String, BTreeSet<String>>>, field: &str, v: String| {
@@ -332,10 +339,16 @@ fn read_entry(root: &Path, e: &Entity, rel: &str) -> Result<Option<Entry>> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(Error::io(&p, "read", err)),
     };
-    let front = match std::str::from_utf8(&bytes) {
+    let mut front = match std::str::from_utf8(&bytes) {
         Ok(t) => front_of(e, t),
         Err(u) => Err(Malformed { line: 1, col: u.valid_up_to() + 1, rule: "utf8" }),
     };
+    // the owner's key is the path's (§4.4)
+    if let (Ok(f), Some(name)) = (&mut front, e.file.owner())
+        && let Some((_, Some(owner))) = e.file.match_path(rel)
+    {
+        f.insert(name.to_string(), Value::Str(owner));
+    }
     let id = file_id::get_file_id(&p).ok();
     Ok(Some(Entry { path: rel.to_string(), size, mtime_ns, hash: fnv(&bytes), id, front }))
 }
@@ -344,7 +357,7 @@ fn insert(ix: &mut EntityIndex, e: &Entity, key: String, entry: Entry) {
     match ix.entries.get(&key) {
         // two files with one key: the one at the template's path is the record
         Some(old) if old.path != entry.path => {
-            if e.file.path_of(&key).as_deref() == Some(entry.path.as_str()) {
+            if e.file.match_path(&entry.path).is_some() {
                 let old = ix.put(e, key.clone(), entry).map(|o| o.path).unwrap_or_default();
                 ix.duplicates.push((key, old));
             } else {
@@ -378,7 +391,8 @@ pub fn refresh(root: &Path, e: &Entity, old: Option<EntityIndex>) -> Result<(Ent
     let mut ix = old.unwrap_or_else(|| EntityIndex { schema_hash: hash, ..Default::default() });
     ix.moves.history = history;
     ix.scanned_ns = now_ns();
-    let (found, mut symlinks) = fsio::walk_stat(root, e.file.folder())?;
+    let (mut found, mut symlinks) = fsio::walk_stat(root, e.file.folder())?;
+    found.retain(|f| e.claims(&f.rel));
     symlinks.sort();
     stale |= ix.symlinks != symlinks;
     ix.symlinks = symlinks;
@@ -721,6 +735,11 @@ struct Dirty {
     /// The notified paths under those folders, relative to the root with `/` and the folder spelt as the schema
     /// spells it, each with whether a folder there must be walked (`Note::settle`).
     paths: HashMap<String, bool>,
+    /// The entities held per folder, and for each entity the notified paths that another entity of its folder took
+    /// first (entities share a folder when records are placed under their owner, §4.4): every entity of a folder
+    /// sees each path.
+    held: HashMap<String, Vec<String>>,
+    later: HashMap<String, HashMap<String, bool>>,
     /// The cookies of `Cache::sync` whose notification has come.
     cookies: HashSet<PathBuf>,
 }
@@ -860,13 +879,18 @@ impl Cache {
             if !d.folders.iter().any(|f| f == folder) {
                 d.folders.push(folder.to_string());
             }
+            let names = d.held.entry(folder.to_string()).or_default();
+            if !names.contains(&e.name) {
+                names.push(e.name.clone());
+            }
             if d.all {
                 d.all = false;
                 d.epoch += 1;
                 d.paths.clear();
+                d.later.clear();
             }
             let under = format!("{folder}/");
-            let mine: Vec<(String, bool)> = d
+            let mut mine: Vec<(String, bool)> = d
                 .paths
                 .iter()
                 .filter(|(p, _)| *p == folder || p.starts_with(&under))
@@ -874,6 +898,20 @@ impl Cache {
                 .collect();
             for (p, _) in &mine {
                 d.paths.remove(p);
+            }
+            // kept for the other entities of the folder, and what they took first given to this one
+            let others: Vec<String> = d.held[folder].iter().filter(|n| **n != e.name).cloned().collect();
+            for o in others {
+                let l = d.later.entry(o).or_default();
+                for (p, settle) in &mine {
+                    *l.entry(p.clone()).or_default() |= *settle;
+                }
+            }
+            for (p, settle) in d.later.remove(&e.name).unwrap_or_default() {
+                match mine.iter_mut().find(|(q, _)| *q == p) {
+                    Some((_, s)) => *s |= settle,
+                    None => mine.push((p, settle)),
+                }
             }
             (d.epoch, mine)
         };
@@ -950,6 +988,10 @@ fn update_paths(root: &Path, e: &Entity, ix: &mut EntityIndex, paths: &[(String,
 /// key equals another indexed key but for case: the name the notification spells may be an old spelling that the
 /// file system still opens, and only a walk reads names as the disk holds them.
 fn put_file(root: &Path, e: &Entity, ix: &mut EntityIndex, key: &str, rel: &str, fold: bool) -> Result<bool> {
+    // another entity's file in a shared folder
+    if !e.claims(rel) {
+        return Ok(true);
+    }
     if ix.duplicates.iter().any(|(k, _)| k == key) {
         return Ok(false);
     }
@@ -979,10 +1021,11 @@ fn put_file(root: &Path, e: &Entity, ix: &mut EntityIndex, key: &str, rel: &str,
 /// when a full scan of the entity must settle it: a symbolic link under it (the scan reports it), or a key that two
 /// files hold.
 fn refresh_under(root: &Path, e: &Entity, ix: &mut EntityIndex, rel: &str) -> Result<bool> {
-    let (found, symlinks) = fsio::walk_stat(root, rel)?;
+    let (mut found, symlinks) = fsio::walk_stat(root, rel)?;
     if !symlinks.is_empty() {
         return Ok(false);
     }
+    found.retain(|f| e.claims(&f.rel));
     let keys: HashSet<&str> = found.iter().map(|f| f.key.as_str()).collect();
     if keys.len() != found.len() || found.iter().any(|f| ix.duplicates.iter().any(|(k, _)| *k == f.key)) {
         return Ok(false);

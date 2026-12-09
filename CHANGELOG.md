@@ -3,6 +3,13 @@
 Each release is a tag `vX.Y.Z` equal to the workspace version; its notes are its section here, followed by the
 board's timings on each platform (see README, CI and releases).
 
+## Unreleased
+
+- A record can be placed under its owner: a template token that names a required reference of the entity
+  (`boards/{board}/notices/{id}.md`) puts the record in its owner's folder. The owner is the path's and is not
+  written in the file; it cannot change; when the owner is renamed by hand, its records' folder follows it, and the
+  links to them are written again. Entities may share a folder when no path is both theirs.
+
 ## 0.0.5
 
 - CI can release a tag already pushed (`gh workflow run ci.yml -f tag=vX.Y.Z`): every job runs on the tag's commit

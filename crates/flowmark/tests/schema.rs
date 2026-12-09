@@ -48,6 +48,29 @@ fn accepts_the_base_schema() {
     assert_eq!(item.file.path_of("T14-1").unwrap(), "items/T14-1.md");
 }
 
+/// A board, and a notice whose template is `tpl` and whose reference to its board is drawn as `rel`.
+fn owned(rel: &str, tpl: &str) -> String {
+    format!(
+        "erDiagram\n    board {{\n        %% file boards/{{id}}.md\n        key id PK\n    }}\n    notice {{\n        %% file {tpl}\n        key id PK\n    }}\n    board {rel} notice : board\n"
+    )
+}
+
+#[test]
+fn a_record_may_be_placed_under_its_owner() {
+    let s = Schema::from_er(&owned("||--o{", "boards/{board}/notices/{id}.md"), 1).unwrap();
+    let (board, notice) = (s.entity("board").unwrap(), s.entity("notice").unwrap());
+    assert_eq!(notice.file.owner(), Some("board"));
+    assert_eq!(notice.file.path_with("N1", Some("free")).as_deref(), Some("boards/free/notices/N1.md"));
+    assert_eq!(notice.file.path_of("N1"), None, "the owner is needed");
+    assert_eq!(notice.file.owner_dir("free").as_deref(), Some("boards/free"));
+    // each path is one entity's
+    assert_eq!(notice.file.match_path("boards/free/notices/N1.md"), Some(("N1".into(), Some("free".into()))));
+    assert_eq!(board.file.match_path("boards/free/notices/N1.md"), None);
+    assert_eq!(board.file.match_path("boards/free.md"), Some(("free".into(), None)));
+    assert_eq!(notice.file.match_path("boards/free.md"), None);
+    assert_eq!(notice.file.match_path("boards/free/other/N1.md"), None);
+}
+
 #[test]
 fn a_slugkey_entity_takes_its_keys_from_its_heading() {
     let s = Schema::from_er(&body("        text title \"heading\"\n", "").replace("key id PK", "slugkey id PK"), 1)
@@ -122,9 +145,9 @@ fn rejects_each_er_rule() {
             Rule::Template,
         ),
         (
-            "template with a field",
+            "template with a name that is no reference",
             "erDiagram\n    item {\n        %% file items/{state}/{id}.md\n        key id PK\n    }\n".into(),
-            Rule::Template,
+            Rule::Owner,
         ),
         (
             "template at the root",
@@ -143,6 +166,18 @@ fn rejects_each_er_rule() {
         ),
         ("trailing remark", body("        text a %% x\n", ""), Rule::Syntax),
         ("two entities one folder", other_folder, Rule::FolderShared),
+        ("owner optional", owned("|o--o{", "boards/{board}/notices/{id}.md"), Rule::Owner),
+        ("owner a list", owned("}o--o{", "boards/{board}/notices/{id}.md"), Rule::Owner),
+        ("owner within a segment", owned("||--o{", "boards/b{board}/notices/{id}.md"), Rule::Template),
+        ("owner as the file", owned("||--o{", "boards/{board}.md"), Rule::Template),
+        ("owner twice", owned("||--o{", "boards/{board}/{board}/{id}.md"), Rule::Template),
+        (
+            "a path of both entities",
+            owned("||--o{", "boards/{board}.md")
+                .replace("{board}.md", "x/{id}.md")
+                .replace("boards/{id}.md", "boards/x/{id}.md"),
+            Rule::FolderShared,
+        ),
         ("entity twice", twice, Rule::EntityTwice),
         ("quote inside a comment", body("        text a \"x \"y\" z\"\n", ""), Rule::Syntax),
         ("upper-case name", body("        text Name\n", ""), Rule::Syntax),
