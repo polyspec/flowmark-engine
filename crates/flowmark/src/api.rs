@@ -55,6 +55,21 @@ pub const OPERATIONS: &[Operation] = &[
         &[("entity", "string", true), ("key", "string", true), ("expected", "object", false)],
     ),
     (
+        "links",
+        "The records a record points at, in its Links section's order: field, entity, key, and whether the record exists.",
+        &[("entity", "string", true), ("key", "string", true)],
+    ),
+    (
+        "referrers",
+        "The records that point at a record: entity, key and field.",
+        &[("entity", "string", true), ("key", "string", true)],
+    ),
+    (
+        "tree",
+        "The records under a record through a parent field of its own entity, depth first: key and depth.",
+        &[("entity", "string", true), ("key", "string", true), ("field", "string", true)],
+    ),
+    (
         "next",
         "The states each state field of a record can move to, and the fields each of those states requires that the record lacks.",
         &[("entity", "string", true), ("key", "string", true)],
@@ -334,6 +349,36 @@ pub fn call(store: &Store, op: &str, args: &Json) -> Result<Json> {
             let expected = read_patch(e, key, obj(args, "expected", false)?)?;
             store.delete(entity, key, &expected)?;
             Ok(json!({ "deleted": key }))
+        }
+        "links" => {
+            let (entity, key) = (s(args, "entity")?, s(args, "key")?);
+            Ok(json!(
+                store
+                    .links(entity, key)?
+                    .iter()
+                    .map(|l| json!({"field": l.field, "entity": l.entity, "key": l.key, "exists": l.exists}))
+                    .collect::<Vec<_>>()
+            ))
+        }
+        "referrers" => {
+            let (entity, key) = (s(args, "entity")?, s(args, "key")?);
+            Ok(json!(
+                store
+                    .referrers(entity, key)?
+                    .iter()
+                    .map(|r| json!({"entity": r.entity, "key": r.key, "field": r.field}))
+                    .collect::<Vec<_>>()
+            ))
+        }
+        "tree" => {
+            let (entity, key, field) = (s(args, "entity")?, s(args, "key")?, s(args, "field")?);
+            Ok(json!(
+                store
+                    .tree(entity, key, field)?
+                    .iter()
+                    .map(|(depth, k)| json!({"key": k, "depth": depth}))
+                    .collect::<Vec<_>>()
+            ))
         }
         "next" => {
             let (entity, key) = (s(args, "entity")?, s(args, "key")?);

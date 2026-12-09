@@ -150,7 +150,24 @@ fn every_operation_through_mcp() {
     let tools = m.call("tools/list", json!({}));
     let names: Vec<&str> =
         tools["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["schema", "get", "list", "count", "insert", "update", "delete", "next", "check", "migrate"]);
+    assert_eq!(
+        names,
+        [
+            "schema",
+            "get",
+            "list",
+            "count",
+            "insert",
+            "update",
+            "delete",
+            "links",
+            "referrers",
+            "tree",
+            "next",
+            "check",
+            "migrate"
+        ]
+    );
 
     let (out, err) = m.tool("schema", json!({}));
     assert!(!err && out["entities"].is_array());

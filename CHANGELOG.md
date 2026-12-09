@@ -18,6 +18,8 @@ board's timings on each platform (see README, CI and releases).
   not guessed. The Links section of a changed file is kept standard; the rest of the file is not touched.
 - `PROBLEMS.md` at the store root lists what the engine could not settle (dangling links, misplaced files,
   duplicate keys, unreadable files, symlinks) with links to the files; it is removed when nothing is left.
+- `links`, `referrers` and `tree` follow references from a record, to a record, and down a parent field of its
+  own entity, on the library, the CLI and MCP; `links` says of each target whether a record holds it.
 - The saved index is format 3: older ones are read again from the files.
 
 ## 0.0.4

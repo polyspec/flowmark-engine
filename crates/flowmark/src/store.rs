@@ -2,7 +2,7 @@
 //! the store's write lock (§9); reads take no lock.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -34,6 +34,16 @@ fn with_links(text: &str, standard: &str) -> Option<String> {
     }
     let (a, b) = (start(text)?, start(standard)?);
     Some(format!("{}{}", &text[..a], &standard[b..]))
+}
+
+/// A reference of a record (`Store::links`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    pub field: String,
+    pub entity: String,
+    pub key: String,
+    /// Whether a record holds the key now; a link to none is dangling.
+    pub exists: bool,
 }
 
 /// A link that `settle_links` wrote again: the record, its reference field, the old and the new key of the target,
@@ -844,6 +854,60 @@ impl Store {
             fsio::replace(&self.root, &p, text.as_bytes())?;
             Ok(Outcome::Changed)
         })
+    }
+
+    /// The records that `entity`/`key` points at (§11), in the order of its Links section: each with its field,
+    /// the target entity and key, and whether a record holds that key now.
+    pub fn links(&self, entity: &str, key: &str) -> Result<Vec<Link>> {
+        let e = self.entity(entity)?;
+        let rec = self.get(entity, key)?;
+        let mut out = Vec::new();
+        for f in &e.fields {
+            let Type::Ref(t) = &f.ty else { continue };
+            let te = self.entity(t)?;
+            let keys: Vec<String> = match rec.fields.get(&f.name) {
+                Some(Value::Str(k)) => vec![k.clone()],
+                Some(Value::List(items)) => {
+                    items.iter().filter_map(|v| if let Value::Str(k) = v { Some(k.clone()) } else { None }).collect()
+                }
+                _ => continue,
+            };
+            let held =
+                self.with_index_now(te, |ix| keys.iter().map(|k| ix.entries.contains_key(k)).collect::<Vec<_>>())?;
+            for (k, exists) in keys.into_iter().zip(held) {
+                out.push(Link { field: f.name.clone(), entity: t.clone(), key: k, exists });
+            }
+        }
+        Ok(out)
+    }
+
+    /// The records under `entity`/`key` through the reference field `field` of the same entity (a parent field):
+    /// each with its depth (1 for a child), depth first, children in key order. A cycle that a person wrote is cut
+    /// where a record would come again.
+    pub fn tree(&self, entity: &str, key: &str, field: &str) -> Result<Vec<(usize, String)>> {
+        self.caught_up()?;
+        let e = self.entity(entity)?;
+        let f = e
+            .fields
+            .iter()
+            .find(|f| f.name == field)
+            .ok_or_else(|| Error::Argument { name: "field".into(), rule: "unknown_field" })?;
+        if f.ty != Type::Ref(entity.to_string()) {
+            return Err(Error::Argument { name: "field".into(), rule: "not_a_parent" });
+        }
+        let children = self.with_index_now(e, |ix| ix.lookup.refs.get(field).cloned().unwrap_or_default())?;
+        let mut out = Vec::new();
+        let mut seen: HashSet<String> = HashSet::from([key.to_string()]);
+        let mut stack: Vec<(usize, String)> =
+            children.get(key).into_iter().flatten().rev().map(|k| (1, k.clone())).collect();
+        while let Some((d, k)) = stack.pop() {
+            if !seen.insert(k.clone()) {
+                continue;
+            }
+            stack.extend(children.get(&k).into_iter().flatten().rev().map(|c| (d + 1, c.clone())));
+            out.push((d, k));
+        }
+        Ok(out)
     }
 
     /// The records that point at `entity`/`key` (§11), from the index.
