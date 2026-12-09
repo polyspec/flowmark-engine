@@ -166,8 +166,15 @@ impl EntityIndex {
     /// Put `entry` under `key`, returning the entry it replaces.
     pub fn put(&mut self, e: &Entity, key: String, entry: Entry) -> Option<Entry> {
         let old = self.remove(e, &key);
-        if old.is_none() {
-            self.moves.came.push(key.clone());
+        match &old {
+            None => self.moves.came.push(key.clone()),
+            // the key's file is another file now (a save that writes a new file, or another file renamed onto it):
+            // the old file may be under another key, and the new one may have been another key's
+            Some(o) if o.id.is_some() && o.id != entry.id => {
+                self.moves.gone.push((key.clone(), o.clone()));
+                self.moves.came.push(key.clone());
+            }
+            Some(_) => {}
         }
         self.note(e, &key, &entry, true);
         self.entries.insert(key, entry);
@@ -193,7 +200,9 @@ impl EntityIndex {
         let gone = std::mem::take(&mut self.moves.gone);
         let came: Vec<String> =
             std::mem::take(&mut self.moves.came).into_iter().filter(|k| self.entries.contains_key(k)).collect();
-        let gone: Vec<(String, Entry)> = gone.into_iter().filter(|(k, _)| !self.entries.contains_key(k)).collect();
+        // a gone file is one whose key no longer holds it: the key is gone, or holds another file now
+        let gone: Vec<(String, Entry)> =
+            gone.into_iter().filter(|(k, x)| self.entries.get(k).is_none_or(|now| now.id != x.id)).collect();
         let mut used_came = vec![false; came.len()];
         let mut used_gone = vec![false; gone.len()];
         for (by, same) in [
@@ -204,8 +213,10 @@ impl EntityIndex {
                 if used_gone[g] {
                     continue;
                 }
-                let hits: Vec<usize> =
-                    (0..came.len()).filter(|&c| !used_came[c] && same(ge, &self.entries[&came[c]])).collect();
+                // a key is not renamed to itself: its file was saved anew
+                let hits: Vec<usize> = (0..came.len())
+                    .filter(|&c| !used_came[c] && came[c] != *old && same(ge, &self.entries[&came[c]]))
+                    .collect();
                 let [c] = hits[..] else { continue };
                 // one to one: no other gone file is the same as the one that came
                 let back =

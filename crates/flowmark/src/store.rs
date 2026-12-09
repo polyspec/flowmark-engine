@@ -321,29 +321,46 @@ impl Store {
         }
         self.locked(|| {
             let mut out = Vec::new();
-            for (t, (old, new, by)) in &found {
+            // every rename of a target entity at once: a swap (A to B and B to A) moves each link once
+            let mut targets: Vec<&Entity> = Vec::new();
+            for (t, _) in &found {
+                if !targets.iter().any(|x| x.name == t.name) {
+                    targets.push(t);
+                }
+            }
+            for t in targets {
+                let map: HashMap<&str, (&str, &'static str)> = found
+                    .iter()
+                    .filter(|(x, _)| x.name == t.name)
+                    .map(|(_, (old, new, by))| (old.as_str(), (new.as_str(), *by)))
+                    .collect();
                 for x in &self.schema.entities {
                     for f in x.fields.iter().filter(|f| f.ty == Type::Ref(t.name.clone())) {
-                        let keys: Vec<String> = self.with_index_now(x, |ix| {
-                            ix.lookup
-                                .refs
-                                .get(&f.name)
-                                .and_then(|m| m.get(old))
-                                .into_iter()
-                                .flatten()
-                                .cloned()
+                        let mut keys: Vec<String> = self.with_index_now(x, |ix| {
+                            let by = ix.lookup.refs.get(&f.name);
+                            map.keys()
+                                .flat_map(|old| by.and_then(|m| m.get(*old)).into_iter().flatten().cloned())
                                 .collect()
                         })?;
+                        keys.sort();
+                        keys.dedup();
                         for k in keys {
                             let Some((rel, text)) = self.read_text(x, &k)? else { continue };
                             let Ok(mut fields) = record::parse(x, &text) else { continue };
                             let Some(v) = fields.get_mut(&f.name) else { continue };
+                            let mut moved = Vec::new();
+                            let mut relink = |s: &mut String| {
+                                if let Some((new, by)) = map.get(s.as_str()) {
+                                    moved.push((s.clone(), new.to_string(), *by));
+                                    *s = new.to_string();
+                                }
+                            };
                             match v {
-                                Value::Str(s) if s == old => *s = new.clone(),
+                                Value::Str(s) => relink(s),
                                 Value::List(items) => {
                                     for i in items.iter_mut() {
-                                        if matches!(i, Value::Str(s) if s == old) {
-                                            *i = Value::Str(new.clone());
+                                        if let Value::Str(s) = i {
+                                            relink(s);
                                         }
                                     }
                                 }
@@ -352,14 +369,16 @@ impl Store {
                             let text2 = record::emit(x, &rel, &fields);
                             if text2 != text {
                                 fsio::replace(&self.root, &self.root.join(&rel), text2.as_bytes())?;
-                                out.push(Relink {
-                                    entity: x.name.clone(),
-                                    key: k.clone(),
-                                    field: f.name.clone(),
-                                    from: old.clone(),
-                                    to: new.clone(),
-                                    by,
-                                });
+                                for (from, to, by) in moved {
+                                    out.push(Relink {
+                                        entity: x.name.clone(),
+                                        key: k.clone(),
+                                        field: f.name.clone(),
+                                        from,
+                                        to,
+                                        by,
+                                    });
+                                }
                             }
                         }
                     }
