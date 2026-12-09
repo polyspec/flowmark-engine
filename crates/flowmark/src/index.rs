@@ -109,6 +109,10 @@ pub struct Lookup {
     pub ranks: BTreeMap<String, usize>,
     /// key in ASCII lower case → how many keys fold to it.
     pub folded: HashMap<String, usize>,
+    /// The keys whose file is not at its template's path (`PROBLEMS.md`).
+    pub misplaced: BTreeSet<String>,
+    /// The keys whose file cannot be read (`PROBLEMS.md`).
+    pub unreadable: BTreeSet<String>,
     /// frontmatter field → value (as JSON; each item of a list) → the keys that hold it: the records a filter's
     /// `in` or `contains` can match, so that a filtered read visits those alone.
     pub values: HashMap<String, HashMap<String, BTreeSet<String>>>,
@@ -141,6 +145,16 @@ impl EntityIndex {
                 self.lookup.folded.remove(&folded);
             }
         }
+        let flag = |s: &mut BTreeSet<String>, on: bool| {
+            if !on {
+            } else if add {
+                s.insert(key.to_string());
+            } else {
+                s.remove(key);
+            }
+        };
+        flag(&mut self.lookup.misplaced, e.file.path_of(key).is_some_and(|p| p != entry.path));
+        flag(&mut self.lookup.unreadable, entry.front.is_err());
         let Ok(front) = &entry.front else { return };
         let set = |m: &mut HashMap<String, HashMap<String, BTreeSet<String>>>, field: &str, v: String| {
             let by = m.entry(field.to_string()).or_default();
