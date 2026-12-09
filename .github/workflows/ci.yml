@@ -179,4 +179,7 @@ jobs:
       - run: cd dist && sha256sum * | tee SHA256SUMS
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$TAG" dist/* --verify-tag --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file notes.md
+        # a tag released by a dispatch is an earlier one: it does not take "latest" from the newest release
+        run: >-
+          gh release create "$TAG" dist/* --verify-tag --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file notes.md
+          ${{ inputs.tag != '' && '--latest=false' || '' }}

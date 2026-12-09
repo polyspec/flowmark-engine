@@ -6,7 +6,8 @@ board's timings on each platform (see README, CI and releases).
 ## Unreleased
 
 - CI can release a tag already pushed (`gh workflow run ci.yml -f tag=vX.Y.Z`): every job runs on the tag's commit
-  and the release is built as the workflow on main says; the tag does not move. 0.0.1 and 0.0.2 are released so.
+  and the release is built as the workflow on main says; the tag does not move. 0.0.1 and 0.0.2 are released so; such a release
+  does not take "latest".
 
 ## 0.0.4
 
