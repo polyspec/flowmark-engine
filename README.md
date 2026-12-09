@@ -112,3 +112,6 @@ reference schema rules and that every schema parses in mermaid.
   version in `Cargo.toml`, with its section in `CHANGELOG.md`. The tag runs CI, and when every job passes it
   releases: the `flowmark` and `flowmark-sidecar` binaries of each platform on a GitHub release, its notes the
   changelog section and the timings.
+- A tag whose run could not release (a runner it named was retired) is released by
+  `gh workflow run ci.yml -f tag=vX.Y.Z`: every job runs on the tag's commit, and the release is built as the
+  workflow on `main` says. No tag is moved or pushed again.
