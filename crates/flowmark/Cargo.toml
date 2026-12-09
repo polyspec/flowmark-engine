@@ -8,7 +8,8 @@ publish.workspace = true
 [dependencies]
 getrandom = "0.4"
 serde_json = { version = "1", features = ["preserve_order"] }
-notify = "8"
+notify = "9"
+file-id = "0.2.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
