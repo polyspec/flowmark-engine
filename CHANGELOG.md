@@ -3,6 +3,13 @@
 Each release is a tag `vX.Y.Z` equal to the workspace version; its notes are its section here, followed by the
 board's timings on each platform (see README, CI and releases).
 
+## 0.0.4
+
+- A filtered `list`, `count` and `count_by` visit only the records whose values an `in` or `contains` of the
+  filter names, from a value lookup that the index keeps with its entries; when those are more than half the
+  records, a pass over the entries is cheaper and is taken. On 50,000 posts a count by an author takes 0.2 ms
+  instead of about 4 ms.
+
 ## 0.0.3
 
 - The Intel macOS binary is built on `macos-15-intel`: GitHub retired `macos-13`, whose job never started, so the
