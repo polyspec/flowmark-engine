@@ -306,6 +306,7 @@ stateDiagram-v2
 - Linux에서 NFD 이름을 커밋하면 NFD로 남는다. 엔진은 그 이름도 같은 키로 읽고, 거기에 쓰면 그 파일을 고친다. 같은 키의 NFC 파일이 함께 커밋되면 위의 `duplicate_key`로 보고한다.
 - `core.quotepath`(기본 true)는 `git status` 같은 출력에서 비ASCII 이름을 `"\355\225\234..."`처럼 보여 줄 뿐이고, 커밋되는 경로를 바꾸지 않는다. 엔진은 git 출력에서 경로를 읽지 않고(HEAD 비교는 `cat-file`에 경로를 넘긴다) 파일 시스템에서 읽는다.
 - `.flowmark/`는 다시 만들 수 있는 색인이라 커밋하지 않는다(`.gitignore`).
+- **저장소에는 `.gitattributes`의 `*.md text eol=lf`를 둔다.** Windows의 git은 기본값(`core.autocrlf` true)으로 체크아웃할 때 줄 끝을 CRLF로 바꾼다. 레코드는 그래도 읽히지만 표준형이 아니라서 `check`가 모든 레코드를 `not_standard_form`으로 보고한다(§6). Windows CI에서 이 실험으로 확인했다.
 
 **실험 (`tests/unicode_names.rs`, `tests/slugkey.rs`, `tests/sidecar.rs`)**
 
@@ -325,7 +326,8 @@ stateDiagram-v2
 
 - macOS(APFS, 로컬): 모두 통과. NFC와 NFD 쌍은 한 파일이고(둘째 쓰기가 첫 파일을 덮음), 대소문자 쌍도 한 파일이다.
 - Linux(docker `rust:1`, ext4 위 overlayfs, 로컬): 모두 통과. NFC와 NFD 쌍과 대소문자 쌍이 두 파일로 남고, 엔진은 각각 `duplicate_key`와 `key_case`로 보고한다. 이 실험에서 키 순서 템플릿의 폴더 훑기가 같은 키를 두 번 세던 것을 찾아 고쳤다(`visit`이 같은 키를 한 번만 센다).
-- 세 OS의 CI: PR의 실행이 정한다(PR 설명에 링크).
+- Windows(CI): 첫 실행에서 git 클론 실험이 `not_standard_form`으로 실패했다. 이름 때문이 아니라 `core.autocrlf`가 줄 끝을 CRLF로 바꿨기 때문이다. 저장소에 `.gitattributes`를 두는 규칙을 위에 더했다.
+- 세 OS의 CI 결과는 PR의 실행 링크로 남긴다.
 
 **`slugkey`(제목 키)**
 

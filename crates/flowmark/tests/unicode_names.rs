@@ -236,6 +236,9 @@ fn a_korean_name_committed_checks_out_as_the_same_key() {
     }
     fs::write(ra.join("index.md"), INDEX).unwrap();
     fs::write(ra.join(".gitignore"), ".flowmark/\n").unwrap();
+    // records are LF (§6): Windows' git (core.autocrlf true by default) would check them out with CRLF, which
+    // reads but is not the standard form
+    fs::write(ra.join(".gitattributes"), "*.md text eol=lf\n").unwrap();
     let st = Store::open(ra).unwrap();
     assert_eq!(st.insert("memo", None, memo("한글 메모")).unwrap(), "한글-메모");
     // a file added in NFD, as a copy from macOS gives it: git on macOS (core.precomposeunicode, true by default)
