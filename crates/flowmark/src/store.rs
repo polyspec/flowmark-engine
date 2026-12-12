@@ -1204,6 +1204,9 @@ impl Store {
             }
         }
         keys.sort();
+        // the two forms of one name (NFC and NFD, which Linux keeps as two files) are one key: counted once, the
+        // other file reported by check (§5)
+        keys.dedup();
         dirs.sort();
         if desc {
             keys.reverse();
