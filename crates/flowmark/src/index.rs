@@ -1085,6 +1085,9 @@ impl Watch {
         watcher
             .watch(root, notify::RecursiveMode::Recursive)
             .map_err(|e| Error::io(root, "watch", std::io::Error::other(e.to_string())))?;
+        // a stream just started can deliver a cookie before changes made earlier than it (FSEvents, under load):
+        // the start returns once a cookie has come back, and from then the cookie of `Cache::sync` is in order
+        cache.sync(root)?;
         Ok(Watch { _watcher: watcher, cache })
     }
 }

@@ -3,6 +3,11 @@
 Each release is a tag `vX.Y.Z` equal to the workspace version; its notes are its section here, followed by the
 board's timings on each platform (see README, CI and releases).
 
+## Unreleased
+
+- A watch starts once a cookie has come back: on macOS a stream just started could deliver a cookie before a
+  change made earlier, so a read right after the watch started might miss that change.
+
 ## 0.0.5
 
 - CI can release a tag already pushed (`gh workflow run ci.yml -f tag=vX.Y.Z`): every job runs on the tag's commit
