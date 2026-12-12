@@ -1,0 +1,181 @@
+# Build, lint and test on the three platforms the engine promises the same meaning on (design K8).
+#
+# The rule: a pull request runs this, and a merge to main does not (the pull request ran it on what is merged). A tag
+# `vX.Y.Z` runs it and, when every job passes, releases: the tag must equal the workspace version and have a section
+# in CHANGELOG.md, and the release carries the binaries of each platform and their timings.
+name: ci
+
+on:
+  pull_request:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  # the tag a release is made of
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    # a bound for a test that hangs, so that it fails in minutes rather than at GitHub's six hours; the engine
+    # itself waits only for events
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # rustup reads rust-toolchain.toml and installs the pinned toolchain on first use
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      # the hand-link experiments (tests/hand_links.rs) write what they observed on this platform to the summary
+      - run: cargo test --locked
+        shell: bash
+        env:
+          FLOWMARK_HAND_LINKS_REPORT: ${{ runner.temp }}/hand-links.md
+      - name: hand-link observations
+        if: always()
+        shell: bash
+        run: |
+          f="$RUNNER_TEMP/hand-links.md"
+          if [ -f "$f" ]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; cp "$f" "hand-links-${{ matrix.os }}.md"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hand-links-${{ matrix.os }}
+          path: hand-links-${{ matrix.os }}.md
+          if-no-files-found: ignore
+
+  # the board's timings on 50,000 posts, each platform's in the job's summary and in the release
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release --locked -p board --bin board-bench
+      - name: run
+        shell: bash
+        run: |
+          target/release/board-bench "$RUNNER_TEMP/bench-store" 50000 > "bench-${{ matrix.os }}.md"
+          cat "bench-${{ matrix.os }}.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.os }}
+          path: bench-${{ matrix.os }}.md
+
+  # the reference implementation of the schema rules, which the engine's schema tests follow
+  reference:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -I tests/test_schema.py
+
+  # every schema in the repository parses in mermaid, so that it renders where markdown is read
+  mermaid:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # --prefix: the root's package.json would otherwise take the modules, out of the script's reach
+      - run: npm install --prefix tests/mermaid --no-save --no-package-lock mermaid@11.12.0 jsdom@26
+      # every markdown file of the repository that holds a mermaid block, each block of it
+      - name: parse
+        shell: bash
+        run: git ls-files '*.md' | xargs grep -l '^```mermaid' | xargs node tests/mermaid/schemas.mjs
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, bench, reference, mermaid]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # platform: the name of the soksak registry for the sidecar package of this target
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, ext: "", platform: linux-x64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, ext: "", platform: linux-arm64 }
+          - { os: macos-latest, target: aarch64-apple-darwin, ext: "", platform: darwin-arm64 }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, ext: "", platform: darwin-x64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, ext: ".exe", platform: windows-x64 }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, ext: ".exe", platform: windows-arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: the tag is the workspace version
+        shell: bash
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "v$v" = "$TAG" || { echo "tag $TAG, workspace version $v"; exit 1; }
+      - run: cargo build --release --locked -p flowmark --bins
+      - name: name the binaries by platform
+        shell: bash
+        run: |
+          mkdir dist
+          for b in flowmark flowmark-sidecar; do
+            cp "target/release/$b${{ matrix.ext }}" "dist/$b-$TAG-${{ matrix.target }}${{ matrix.ext }}"
+          done
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # the sidecar package of the soksak registry: npm pack (which keeps the execute bit) of the folder that holds
+      # sidecar.json and the built executable, named <file name>-<version>-<platform>.tgz
+      - name: pack the sidecar for the soksak registry
+        shell: bash
+        run: |
+          v="${TAG#v}"
+          node -e '
+            const fs = require("fs"), [v, ext] = process.argv.slice(1), exe = "target/release/flowmark-sidecar" + ext;
+            const edit = (f, g) => { const j = JSON.parse(fs.readFileSync(f, "utf8")); g(j); fs.writeFileSync(f, JSON.stringify(j, null, 2) + "\n"); };
+            edit("package.json", (j) => { j.version = v; j.files = ["sidecar.json", exe]; });
+            edit("sidecar.json", (j) => { j.executable = exe; });' "$v" "${{ matrix.ext }}"
+          f="$(npm pack --json | node -p 'JSON.parse(require("fs").readFileSync(0)).at(-1).filename')"
+          mv "$f" "dist/soksak-sidecar-flowmark-engine-$v-${{ matrix.platform }}.tgz"
+          tar -tzvf "dist/soksak-sidecar-flowmark-engine-$v-${{ matrix.platform }}.tgz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+
+  publish:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bench-*
+          merge-multiple: true
+          path: bench
+      - uses: actions/checkout@v4
+        with:
+          path: src
+      # the release's notes: its section of CHANGELOG.md, then each platform's timings
+      - name: notes
+        shell: bash
+        run: |
+          v="${TAG#v}"
+          awk -v h="## $v" '$0==h{on=1;next} /^## /{on=0} on' src/CHANGELOG.md > notes.md
+          test -s notes.md || { echo "CHANGELOG.md has no section ## $v"; exit 1; }
+          for f in bench/*.md; do echo; cat "$f"; done >> notes.md
+      # the sha256 of each file, which the registry entry of a sidecar release names
+      - run: cd dist && sha256sum * | tee SHA256SUMS
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "$TAG" dist/* --verify-tag --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file notes.md

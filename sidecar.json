@@ -1,0 +1,6 @@
+{
+  "executable": "target/release/flowmark-sidecar",
+  "displayName": "soksak://sidecar/flowmark",
+  "protocol": 1,
+  "message": { "form": "json-object", "operationField": "operation" }
+}
