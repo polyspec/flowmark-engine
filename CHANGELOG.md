@@ -5,6 +5,13 @@ board's timings on each platform (see README, CI and releases).
 
 ## Unreleased
 
+- Keys hold letters and digits of every script: a `slugkey` made from a Korean title is the Korean title itself
+  (`첫 번째 글` → `첫-번째-글`), no longer transliterated. A key is NFC; a file named in NFD (a copy from macOS, a
+  zip, rsync) is read as its NFC key and written in place; keys are unique by NFC and case folded together, so
+  no two records can be one file on macOS or Windows, and a pair that is two files on Linux is reported
+  (`duplicate_key`, `key_case`), never picked from. The sidecar, CLI and MCP take keys in either form. Links write
+  the key in NFC and read percent-encoded and NFD links too. Characters some file system refuses (`/ \ : * ? " < >
+  |`, controls, spaces, format characters), a trailing `.` and Windows' reserved names stay out of keys.
 - A record can be placed beside its owner: a template that starts with a required reference of the entity
   (`{post}/comments/{id}.md`) puts the record in the folder named as its owner's file, `posts/…/{id}/comments/`
   beside `posts/…/{id}.md`. The owner is the path's and is not

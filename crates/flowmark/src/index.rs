@@ -107,7 +107,7 @@ pub struct Lookup {
     pub refs: HashMap<String, HashMap<String, BTreeSet<String>>>,
     /// rank value → how many records hold it; the last is the greatest.
     pub ranks: BTreeMap<String, usize>,
-    /// key in ASCII lower case → how many keys fold to it.
+    /// key folded (`key::fold`: NFC, lower case) → how many keys fold to it.
     pub folded: HashMap<String, usize>,
     /// The keys whose file is not at its template's path (`PROBLEMS.md`).
     pub misplaced: BTreeSet<String>,
@@ -136,7 +136,7 @@ pub fn ref_targets(v: Option<&Value>) -> Vec<&str> {
 
 impl EntityIndex {
     fn note(&mut self, e: &Entity, key: &str, entry: &Entry, add: bool) {
-        let folded = key.to_ascii_lowercase();
+        let folded = crate::key::fold(key);
         if add {
             *self.lookup.folded.entry(folded).or_default() += 1;
         } else if let Some(n) = self.lookup.folded.get_mut(&folded) {
@@ -157,9 +157,11 @@ impl EntityIndex {
             Ok(f) => e.path_for(key, f),
             Err(_) => e.file.path_of(key),
         };
+        // a file whose name is in NFD is at its place: its name is the key in another form (§5)
         flag(
             &mut self.lookup.misplaced,
-            place.is_none_or(|p| p != entry.path) && (e.file.owner().is_none() || entry.front.is_ok()),
+            place.is_none_or(|p| p != crate::key::nfc(&entry.path))
+                && (e.file.owner().is_none() || entry.front.is_ok()),
         );
         flag(&mut self.lookup.unreadable, entry.front.is_err());
         let Ok(front) = &entry.front else { return };
@@ -786,9 +788,9 @@ fn is_cookie(root: &Path, p: &Path) -> bool {
     p.parent() == Some(root) && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(COOKIE))
 }
 
-/// `a` and `b` name the same entry: equal, or equal but for ASCII case where the file system folds case.
+/// `a` and `b` name the same entry: equal, or equal but for case and normalization where the file system folds case.
 fn same_name(a: &str, b: &str, fold: bool) -> bool {
-    a == b || (fold && a.eq_ignore_ascii_case(b))
+    a == b || (fold && crate::key::fold(a) == crate::key::fold(b))
 }
 
 impl Cache {
@@ -969,7 +971,7 @@ fn update_paths(root: &Path, e: &Entity, ix: &mut EntityIndex, paths: &[(String,
         let name = rel.rsplit('/').next().unwrap_or("");
         let p = root.join(rel);
         let settled = match name.strip_suffix(".md").filter(|_| name != "index.md") {
-            Some(key) => put_file(root, e, ix, key, rel, fold)?,
+            Some(key) => put_file(root, e, ix, &crate::key::nfc(key), rel, fold)?,
             // a file that is not a record
             None if p.is_file() => true,
             None if *settle || !p.exists() => refresh_under(root, e, ix, rel)?,
@@ -995,7 +997,7 @@ fn put_file(root: &Path, e: &Entity, ix: &mut EntityIndex, key: &str, rel: &str,
     if ix.duplicates.iter().any(|(k, _)| k == key) {
         return Ok(false);
     }
-    let folded = ix.lookup.folded.get(&key.to_ascii_lowercase()).copied().unwrap_or(0);
+    let folded = ix.lookup.folded.get(&crate::key::fold(key)).copied().unwrap_or(0);
     if fold && folded > usize::from(ix.entries.contains_key(key)) {
         return Ok(false);
     }

@@ -179,7 +179,7 @@ impl Store {
                 if let Err(rule) = key::check(e.key_kind, k) {
                     problems.push(problem("key", path, &[("rule", rule.into())]));
                 }
-                if let Some(other) = lower.insert(k.to_ascii_lowercase(), path) {
+                if let Some(other) = lower.insert(crate::key::fold(k), path) {
                     problems.push(problem("key_case", path, &[("other", other.into())]));
                 }
                 if ix.lookup.misplaced.contains(k) {

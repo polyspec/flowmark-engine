@@ -7,7 +7,21 @@ use proptest::prelude::*;
 
 #[test]
 fn user_keys() {
-    for k in ["T14-1", "F1234", "v1.2.0", "a", "20260102-4237", "x.y.z", "conx", "index2", "A".repeat(128).as_str()] {
+    for k in [
+        "T14-1",
+        "F1234",
+        "v1.2.0",
+        "a",
+        "20260102-4237",
+        "x.y.z",
+        "conx",
+        "index2",
+        "A".repeat(128).as_str(),
+        "한",
+        "첫-번째-글",
+        "café",
+        "東京",
+    ] {
         assert_eq!(check_user(k), Ok(()), "{k}");
     }
     let refused = [
@@ -18,7 +32,21 @@ fn user_keys() {
         ("a/b", "key_syntax"),
         ("../x", "key_syntax"),
         ("a_b", "key_syntax"),
-        ("한", "key_syntax"),
+        ("a:b", "key_syntax"),
+        ("a*b", "key_syntax"),
+        ("a?b", "key_syntax"),
+        ("a\"b", "key_syntax"),
+        ("a<b", "key_syntax"),
+        ("a>b", "key_syntax"),
+        ("a|b", "key_syntax"),
+        ("a\\b", "key_syntax"),
+        ("a\u{7}b", "key_syntax"),
+        ("a\u{200b}b", "key_syntax"),
+        ("\u{301}a", "key_syntax"),
+        ("한 글", "key_syntax"),
+        ("\u{1112}\u{1161}\u{11ab}", "key_nfc"),
+        ("COM\u{b9}", "key_reserved"),
+        ("메모.", "key_dot"),
         ("a.", "key_dot"),
         ("a..b", "key_dot"),
         ("index", "key_reserved"),

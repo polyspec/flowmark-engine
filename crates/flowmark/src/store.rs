@@ -651,7 +651,9 @@ impl Store {
             self.with_index_now(e, |ix| ix.entries.get(key).map(|x| x.path.clone()))?
                 .ok_or_else(|| Error::NotFound { entity: e.name.clone(), key: key.to_string() })?
         } else {
-            e.file.path_of(key).ok_or_else(|| invalid(key, &e.key_name, "key_template"))?
+            let rel = e.file.path_of(key).ok_or_else(|| invalid(key, &e.key_name, "key_template"))?;
+            // the file as the disk spells its name, so that a write replaces it rather than making a twin (§5)
+            fsio::on_disk(&self.root, &rel)
         };
         let p = self.root.join(&rel);
         Ok((rel, p))
@@ -677,11 +679,12 @@ impl Store {
         };
         let name = format!("{key}.md");
         let dir = p.parent().unwrap_or(&self.root);
+        // exact but for normalization: a name in NFD is the key's (§5)
         let exact = known
             || fs::read_dir(dir)
                 .map_err(|err| Error::io(dir, "read_dir", err))?
                 .filter_map(|x| x.ok())
-                .any(|x| x.file_name().to_str() == Some(name.as_str()));
+                .any(|x| x.file_name().to_str().is_some_and(|n| key::nfc(n) == name));
         if !exact {
             return Ok(None);
         }
@@ -771,7 +774,7 @@ impl Store {
         // a watched store looks the folded key up: the index holds the key of every record file in the entity's
         // folder, so this finds what the folders on the path would, and a case variant held elsewhere besides
         if self.cache.is_some() || e.file.owner().is_some() {
-            let folded = key.to_ascii_lowercase();
+            let folded = key::fold(key);
             return self.with_index_now(e, |ix| ix.lookup.folded.contains_key(&folded));
         }
         let Some(rel) = e.file.path_of(key) else { return Ok(false) };
@@ -788,7 +791,7 @@ impl Store {
                 };
                 for entry in entries {
                     let entry = entry.map_err(|err| Error::io(d, "read_dir", err))?;
-                    if entry.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(seg)) {
+                    if entry.file_name().to_str().is_some_and(|n| key::fold(n) == key::fold(seg)) {
                         if last {
                             return Ok(true);
                         }
@@ -1197,7 +1200,7 @@ impl Store {
                 && name != "index.md"
                 && let Some(k) = name.strip_suffix(".md")
             {
-                keys.push(k.to_string());
+                keys.push(key::nfc(k).into_owned());
             }
         }
         keys.sort();

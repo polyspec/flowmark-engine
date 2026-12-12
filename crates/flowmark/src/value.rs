@@ -265,6 +265,8 @@ pub fn from_json(f: &Field, j: &serde_json::Value) -> Result<Value, &'static str
             (Type::Real, serde_json::Value::Number(n)) => n.as_f64().map(Value::Real).ok_or("type"),
             (Type::Bool, serde_json::Value::Bool(b)) => Ok(Value::Bool(*b)),
             (Type::Int | Type::Real | Type::Bool, _) => Err("type"),
+            // a reference names a key, which is NFC (§5)
+            (Type::Ref(_), serde_json::Value::String(s)) => Ok(Value::Str(crate::key::nfc(s).into_owned())),
             (_, serde_json::Value::String(s)) => Ok(Value::Str(s.clone())),
             _ => Err("type"),
         }

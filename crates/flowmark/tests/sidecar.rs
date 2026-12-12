@@ -143,3 +143,36 @@ fn the_sidecar_executable_needs_no_arguments() {
     assert_eq!((m["surface"].clone(), m["body"]["error"]["name"].clone()), (json!(7), json!("store")));
     assert!(out.status.success());
 }
+
+#[test]
+fn a_korean_key_is_made_from_the_title_and_taken_in_either_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root_s = root.to_str().unwrap();
+    let schema = "# memos\n\n```mermaid\nerDiagram\n    memo {\n        %% file memos/{id}.md\n        slugkey id PK\n        text title \"heading\"\n    }\n    memo }o--o{ memo : related\n```\n";
+    let mut sc = Sidecar::start();
+    let out = sc.call("m", root_s, json!({ "operation": "open", "store": ".memos", "schema": schema }));
+    assert!(out.get("error").is_none(), "{out}");
+    let out =
+        sc.call("m", root_s, json!({ "operation": "insert", "entity": "memo", "fields": { "title": "키 포맷" } }));
+    assert_eq!(out, json!({ "key": "키-포맷" }));
+    assert!(root.join(".memos/memos/키-포맷.md").is_file());
+    // the key and a reference given in NFD (as a name read on macOS) are the NFC key
+    let nfd = "\u{110f}\u{1175}-\u{1111}\u{1169}\u{1106}\u{1162}\u{11ba}";
+    let out = sc.call("m", root_s, json!({ "operation": "get", "entity": "memo", "key": nfd }));
+    assert_eq!(out["key"], "키-포맷", "{out}");
+    let out = sc.call(
+        "m",
+        root_s,
+        json!({ "operation": "insert", "entity": "memo", "fields": { "title": "다른", "related": [nfd] } }),
+    );
+    assert_eq!(out, json!({ "key": "다른" }));
+    let out = sc.call("m", root_s, json!({ "operation": "get", "entity": "memo", "key": "다른" }));
+    assert_eq!(out["fields"]["related"], json!(["키-포맷"]), "{out}");
+    let out = sc.call(
+        "m",
+        root_s,
+        json!({ "operation": "insert", "entity": "memo", "key": "키-포맷", "fields": { "title": "x" } }),
+    );
+    assert_eq!(out["error"]["rule"], "unique", "{out}");
+}
