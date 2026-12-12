@@ -440,7 +440,8 @@ fn show_board(st: &Store, id: &str, q: &str) -> Response {
         h += "<table>\n<tr><th>Title</th><th>Author</th><th>Tags</th><th>Written</th></tr>\n";
         // the comments of the page's posts, counted by post in one pass
         let shown = Pred::In(p.items.iter().map(|i| Value::Str(i.key.clone())).collect());
-        let counts = match st.count_by("comment", &[("post".into(), shown)], "post") {
+        let entity = if id == "notice" { "notice_comment" } else { "comment" };
+        let counts = match st.count_by(entity, &[("post".into(), shown)], "post") {
             Ok(c) => c,
             Err(e) => return failure(&e),
         };
@@ -638,7 +639,7 @@ fn show_post(st: &Store, key: &str, error: Option<String>) -> Response {
     );
     // the comments, each reply under the comment it answers, in the order they were written
     let q = Query { filter: vec![("post".into(), is(key))], limit: usize::MAX, ..Default::default() };
-    let c: Vec<(String, Fields)> = match st.list("comment", &q) {
+    let c: Vec<(String, Fields)> = match st.list(comments_of(st, key), &q) {
         Ok(p) => p.items.into_iter().filter_map(|i| i.record.ok().map(|f| (i.key, f))).collect(),
         Err(e) => return failure(&e),
     };
@@ -756,6 +757,15 @@ fn delete_post(st: &Store, key: &str, body: &str) -> Response {
 
 // ---- comments ----
 
+/// The entity of a post's comments: a notice's are placed beside the notice's file (`posts/…/{post}/comments/`), the other
+/// posts' are kept apart (`comments/…`) and link to their post. The schema declares both.
+pub fn comments_of(st: &Store, post: &str) -> &'static str {
+    match st.get("post", post) {
+        Ok(r) if text(&r.fields, "board") == "notice" => "notice_comment",
+        _ => "comment",
+    }
+}
+
 fn create_comment(st: &Store, body: &str) -> Response {
     let fm = form(body);
     let post = value(&fm, "post");
@@ -765,7 +775,7 @@ fn create_comment(st: &Store, body: &str) -> Response {
             f.insert(n.into(), v);
         }
     }
-    match st.insert("comment", None, f) {
+    match st.insert(comments_of(st, post), None, f) {
         Ok(k) => redirect(format!("/posts/{post}#c-{k}")),
         Err(e) if refused(&e) && st.get("post", post).is_ok() => {
             let mut r = show_post(st, post, Some(explain(&e)));
@@ -779,7 +789,7 @@ fn create_comment(st: &Store, body: &str) -> Response {
 fn delete_comment(st: &Store, key: &str, body: &str) -> Response {
     let fm = form(body);
     let post = value(&fm, "post");
-    match st.delete("comment", key, &Patch::new()) {
+    match st.delete(comments_of(st, post), key, &Patch::new()) {
         Ok(()) => redirect(format!("/posts/{post}")),
         Err(e) if refused(&e) => show_post(st, post, Some(explain(&e))),
         Err(e) => failure(&e),

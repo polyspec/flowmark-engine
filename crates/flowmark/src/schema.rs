@@ -46,6 +46,8 @@ pub enum Rule {
     HeadingTwice,
     /// A `slugkey` entity has no heading field to make its keys from.
     SlugWithoutHeading,
+    /// A template's owner token names no required single reference of the entity.
+    Owner,
     BodyTwice,
     SectionTwice,
     /// A section titled as the references' section (`## Links`, §11).
@@ -106,6 +108,7 @@ impl Rule {
             FieldTwice => "field_twice",
             HeadingTwice => "heading_twice",
             SlugWithoutHeading => "slug_without_heading",
+            Owner => "template_owner",
             BodyTwice => "body_twice",
             SectionTwice => "section_twice",
             SectionReserved => "section_reserved",
@@ -207,23 +210,50 @@ pub enum Part {
     Key,
     Bucket,
     Slice(usize, usize),
+    /// The key of the record's owner: a required single reference of the entity, whose value is the path's and
+    /// is written nowhere else (§4.4).
+    Owner(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Template {
     pub raw: String,
     pub parts: Vec<Part>,
+    /// For a record placed under its owner (`{owner}/…`, §4.4): the owner's template. The record's folder is the
+    /// owner's file path without `.md`, so the owner and what it holds sit side by side.
+    pub under: Option<Box<Template>>,
 }
 
 impl Template {
-    /// The collection folder: the first segment of the template.
+    /// The collection folder: the first segment of the template (of the owner's, for a record under its owner).
     pub fn folder(&self) -> &str {
-        self.raw.split('/').next().unwrap_or("")
+        match &self.under {
+            Some(u) => u.folder(),
+            None => self.raw.split('/').next().unwrap_or(""),
+        }
+    }
+
+    /// The template written out, an owner's token replaced by the owner's template without `.md`: what a path of
+    /// this entity looks like, segment by segment.
+    pub fn expanded(&self) -> String {
+        match &self.under {
+            Some(u) => {
+                let rest = self.raw.split_once('/').map_or("", |x| x.1);
+                format!("{}/{rest}", u.expanded().trim_end_matches(".md"))
+            }
+            None => self.raw.clone(),
+        }
     }
 
     /// The path of the record with this key, relative to the store root (§4.4). `None` when a slice reaches past
-    /// the end of the key.
+    /// the end of the key, or the template places a record under its owner (`path_with`).
     pub fn path_of(&self, key: &str) -> Option<String> {
+        self.path_with(key, None)
+    }
+
+    /// The path of the record with this key and, for a record under its owner, the owner's key. `None` when a
+    /// slice reaches past the end of the key or the owner is missing.
+    pub fn path_with(&self, key: &str, owner: Option<&str>) -> Option<String> {
         let mut out = String::new();
         for p in &self.parts {
             match p {
@@ -231,9 +261,48 @@ impl Template {
                 Part::Key => out.push_str(key),
                 Part::Bucket => out.push_str(&bucket(key)),
                 Part::Slice(a, b) => out.push_str(key.get(*a..*b)?),
+                Part::Owner(_) => out.push_str(&self.owner_dir(owner?)?),
             }
         }
         Some(out)
+    }
+
+    /// The owner field, for a record placed under its owner.
+    pub fn owner(&self) -> Option<&str> {
+        self.parts.iter().find_map(|p| if let Part::Owner(f) = p { Some(f.as_str()) } else { None })
+    }
+
+    /// The key and the owner's key of the record file at `rel`, when `rel` is a path this template makes.
+    pub fn match_path(&self, rel: &str) -> Option<(String, Option<String>)> {
+        let key = rel.rsplit('/').next()?.strip_suffix(".md")?;
+        let owner = match &self.under {
+            None => None,
+            Some(u) => {
+                // the owner's path is the first segments of `rel`, as many as the owner's template has
+                let n = u.expanded().split('/').count();
+                let segs: Vec<&str> = rel.split('/').collect();
+                if segs.len() <= n {
+                    return None;
+                }
+                let (k, _) = u.match_path(&format!("{}.md", segs[..n].join("/")))?;
+                Some(k)
+            }
+        };
+        (self.path_with(key, owner.as_deref()).as_deref() == Some(rel)).then(|| (key.to_string(), owner))
+    }
+
+    /// The folder that holds every record of the owner `owner`: the owner's file path without `.md`.
+    pub fn owner_dir(&self, owner: &str) -> Option<String> {
+        let p = self.under.as_ref()?.path_of(owner)?;
+        Some(p.strip_suffix(".md")?.to_string())
+    }
+
+    /// Whether some path could be made by both templates: the same number of segments, and no segment whose
+    /// literals differ. Two entities may share a folder only when no path is theirs both (§4.4).
+    pub fn overlaps(&self, other: &Template) -> bool {
+        let (a, b) = (self.expanded(), other.expanded());
+        let (a, b): (Vec<&str>, Vec<&str>) = (a.split('/').collect(), b.split('/').collect());
+        a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| x.contains('{') || y.contains('{') || x == y)
     }
 }
 
@@ -258,9 +327,40 @@ pub struct Entity {
     /// relationship order (§4.1).
     pub fields: Vec<Field>,
     pub line: usize,
+    /// The templates of the entities declared before this one in the same folder (§4.4): a path one of them makes
+    /// is theirs. Empty when the folder is this entity's alone.
+    pub before: Vec<Template>,
+    /// The templates of the entities declared after this one in the same folder.
+    pub after: Vec<Template>,
 }
 
 impl Entity {
+    /// Whether the record file at `rel`, under this entity's folder, is this entity's: it is at this entity's
+    /// template path, or at no path of another entity of the folder and this entity is the folder's first (a file
+    /// out of every template's place is reported as misplaced by one entity).
+    pub fn claims(&self, rel: &str) -> bool {
+        if self.before.is_empty() && self.after.is_empty() {
+            return true;
+        }
+        self.file.match_path(rel).is_some()
+            || (self.before.is_empty() && !self.after.iter().any(|t| t.match_path(rel).is_some()))
+    }
+
+    /// The path of the record `key` whose fields are `fields` (the owner's key among them, for a record placed
+    /// under its owner). `None` when the template cannot place it.
+    pub fn path_for(&self, key: &str, fields: &crate::value::Fields) -> Option<String> {
+        let owner = self.file.owner().and_then(|o| match fields.get(o) {
+            Some(crate::value::Value::Str(k)) => Some(k.as_str()),
+            _ => None,
+        });
+        self.file.path_with(key, owner)
+    }
+
+    /// Whether another entity keeps records in this entity's folder.
+    pub fn shares_folder(&self) -> bool {
+        !(self.before.is_empty() && self.after.is_empty())
+    }
+
     pub fn field(&self, name: &str) -> Option<&Field> {
         self.fields.iter().find(|f| f.name == name)
     }
@@ -480,8 +580,8 @@ fn parse_er(text: &str, first_line: usize) -> Result<Vec<Entity>, SchemaError> {
         };
         if s == "}" {
             let Some((key_name, key_kind)) = key.take() else { return err(n, col, Rule::NoKey, name.as_str()) };
-            let Some(file) = file.take() else { return err(n, col, Rule::FileLine, name.as_str()) };
-            check_template(&file, &key_name, *eline)?;
+            let Some(mut file) = file.take() else { return err(n, col, Rule::FileLine, name.as_str()) };
+            check_template(&mut file, &key_name, *eline)?;
             entities.push(Entity {
                 name: name.clone(),
                 file,
@@ -489,6 +589,8 @@ fn parse_er(text: &str, first_line: usize) -> Result<Vec<Entity>, SchemaError> {
                 key_kind,
                 fields: std::mem::take(fields),
                 line: *eline,
+                before: Vec::new(),
+                after: Vec::new(),
             });
             cur = None;
             continue;
@@ -675,11 +777,39 @@ fn parse_er(text: &str, first_line: usize) -> Result<Vec<Entity>, SchemaError> {
             }
         }
     }
-    let mut folders: HashMap<&str, &str> = HashMap::new();
-    for e in &entities {
-        if folders.insert(e.file.folder(), &e.name).is_some() {
+    // an owner token names a required single reference of the entity, to an entity that is under no owner itself;
+    // the record takes the owner's template, beside whose files it is placed
+    let plain: HashMap<String, Template> = entities.iter().map(|e| (e.name.clone(), e.file.clone())).collect();
+    for e in &mut entities {
+        let Some(o) = e.file.owner().map(str::to_string) else { continue };
+        let target = e.fields.iter().find(|f| f.name == o && !f.list && !f.optional).and_then(|f| match &f.ty {
+            Type::Ref(t) => Some(t.clone()),
+            _ => None,
+        });
+        match target.and_then(|t| plain.get(&t)) {
+            Some(u) if u.owner().is_none() => e.file.under = Some(Box::new(u.clone())),
+            _ => return err(e.line, 1, Rule::Owner, o.as_str()),
+        }
+    }
+    let files: HashMap<String, Template> = entities.iter().map(|e| (e.name.clone(), e.file.clone())).collect();
+    for e in &mut entities {
+        for f in &mut e.fields {
+            if let Type::Ref(t) = &f.ty {
+                f.target_file = files.get(t).cloned();
+            }
+        }
+    }
+    // entities may share a folder (records placed under their owner's) when no path is both theirs
+    for (i, e) in entities.iter().enumerate() {
+        if entities[..i].iter().any(|o| o.file.folder() == e.file.folder() && o.file.overlaps(&e.file)) {
             return err(e.line, 1, Rule::FolderShared, e.file.folder());
         }
+    }
+    let all: Vec<(String, Template)> = entities.iter().map(|e| (e.file.folder().to_string(), e.file.clone())).collect();
+    for (i, e) in entities.iter_mut().enumerate() {
+        let folder = e.file.folder().to_string();
+        e.before = all[..i].iter().filter(|(f, _)| *f == folder).map(|(_, t)| t.clone()).collect();
+        e.after = all[i + 1..].iter().filter(|(f, _)| *f == folder).map(|(_, t)| t.clone()).collect();
     }
     Ok(entities)
 }
@@ -774,7 +904,8 @@ fn parse_template(raw: &str, n: usize, col: usize) -> Result<Template, SchemaErr
                 let Some(end) = rest.find('}') else { return err(n, col, Rule::Template, raw) };
                 let tok = &rest[1..end];
                 let part = match tok.split_once(':') {
-                    None => Part::Key,
+                    // the key's own token, or an owner's (check_template and the fields decide)
+                    None => Part::Owner(tok.to_string()),
                     Some((_, "bucket")) => Part::Bucket,
                     Some((_, slice)) => match slice.split_once("..").map(|(a, b)| (a.parse(), b.parse())) {
                         Some((Ok(a), Ok(b))) if a < b => Part::Slice(a, b),
@@ -795,24 +926,36 @@ fn parse_template(raw: &str, n: usize, col: usize) -> Result<Template, SchemaErr
             }
         }
     }
-    Ok(Template { raw: raw.to_string(), parts })
+    Ok(Template { raw: raw.to_string(), parts, under: None })
 }
 
-fn check_template(t: &Template, key: &str, line: usize) -> Result<(), SchemaError> {
+fn check_template(t: &mut Template, key: &str, line: usize) -> Result<(), SchemaError> {
+    for p in &mut t.parts {
+        if matches!(p, Part::Owner(f) if f == key) {
+            *p = Part::Key;
+        }
+    }
     let bad = || err(line, 1, Rule::Template, t.raw.as_str());
     let segs: Vec<&str> = t.raw.split('/').collect();
-    if segs.len() < 2 || !is_name(segs[0]) || segs.iter().any(|s| s.is_empty() || *s == "..") {
+    // the first segment is the collection's folder, or the owner's token: `{owner}/…` places the record beside
+    // its owner's file
+    let owner_first = t.owner().is_some_and(|f| segs[0] == format!("{{{f}}}"));
+    if segs.len() < 2 || !(is_name(segs[0]) || owner_first) || segs.iter().any(|s| s.is_empty() || *s == "..") {
         return bad();
     }
     if !t.raw.ends_with(&format!("{{{key}}}.md")) {
         return bad();
     }
-    // every token names the key
+    // every token names the key, but one owner token, the first segment, which the fields check
+    let owners = t.parts.iter().filter(|p| matches!(p, Part::Owner(_))).count();
+    if owners > 1 || (owners == 1 && !owner_first) {
+        return bad();
+    }
     let mut rest = t.raw.as_str();
     while let Some(i) = rest.find('{') {
         let end = rest[i..].find('}').map(|e| i + e).unwrap_or(rest.len());
         let tok = &rest[i + 1..end];
-        if tok.split(':').next() != Some(key) {
+        if tok.split(':').next() != Some(key) && Some(tok) != t.owner() {
             return bad();
         }
         rest = rest.get(end + 1..).unwrap_or("");

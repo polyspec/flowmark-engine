@@ -64,6 +64,9 @@ pub fn parse(e: &Entity, text: &str) -> Result<Fields, Malformed> {
             if fields.contains_key(name) {
                 return bad(i, 1, "field_twice");
             }
+            if e.file.owner() == Some(name) {
+                return bad(i, 1, "owner_in_links");
+            }
             let v = value::parse_front(f, text).or_else(|(c, rule)| bad(i, name.len() + 3 + c, rule))?;
             if !matches!(&v, Value::List(x) if x.is_empty()) {
                 fields.insert(name.to_string(), v);
@@ -137,6 +140,10 @@ pub fn parse(e: &Entity, text: &str) -> Result<Fields, Malformed> {
         let Some(f) = e.field(name).filter(|f| matches!(f.ty, Type::Ref(_))) else {
             return bad(n, 3, "undeclared_field");
         };
+        // the owner's key is the path's (§4.4)
+        if e.file.owner() == Some(name) {
+            return bad(n, 3, "owner_in_links");
+        }
         let key = key.map_err(|rule| Malformed { line: n, col: name.len() + 5, rule })?;
         match fields.get_mut(name) {
             Some(Value::List(items)) if f.list => items.push(Value::Str(key)),
@@ -177,6 +184,23 @@ pub fn parse(e: &Entity, text: &str) -> Result<Fields, Malformed> {
 /// Write a record in the standard form: LF line ends, one blank line between blocks, one newline at the end. `path`
 /// is the record's own path from the store root (`/` separated), from which its references' links are made.
 pub fn emit(e: &Entity, path: &str, fields: &Fields) -> String {
+    emit_with(e, path, fields, &|f, k| f.target_file.as_ref().and_then(|t| t.path_of(k)))
+}
+
+/// `parse` of the record file at `rel`: with the owner's key, which is the path's (§4.4).
+pub fn parse_at(e: &Entity, rel: &str, text: &str) -> Result<Fields, Malformed> {
+    let mut f = parse(e, text)?;
+    if let Some(name) = e.file.owner()
+        && let Some((_, Some(owner))) = e.file.match_path(rel)
+    {
+        f.insert(name.to_string(), Value::Str(owner));
+    }
+    Ok(f)
+}
+
+/// `emit`, with `target` giving the path of a reference's target record (which, for a record placed under its
+/// owner, the template alone cannot). The owner's reference is the path's and is not written (§4.4).
+pub fn emit_with(e: &Entity, path: &str, fields: &Fields, target: &dyn Fn(&Field, &str) -> Option<String>) -> String {
     let mut blocks = Vec::new();
     let front: Vec<String> = e
         .fields
@@ -217,7 +241,7 @@ pub fn emit(e: &Entity, path: &str, fields: &Fields) -> String {
     let links: Vec<String> = e
         .fields
         .iter()
-        .filter(|f| matches!(f.ty, Type::Ref(_)))
+        .filter(|f| matches!(f.ty, Type::Ref(_)) && e.file.owner() != Some(f.name.as_str()))
         .flat_map(|f| {
             let keys: Vec<&str> = match fields.get(&f.name) {
                 Some(Value::Str(k)) => vec![k.as_str()],
@@ -226,7 +250,7 @@ pub fn emit(e: &Entity, path: &str, fields: &Fields) -> String {
                 }
                 _ => Vec::new(),
             };
-            keys.into_iter().map(move |k| format!("- {}: [{k}]({})", f.name, link_target(f, path, k)))
+            keys.into_iter().map(move |k| format!("- {}: [{k}]({})", f.name, link_to(target(f, k).as_deref(), path, k)))
         })
         .collect();
     if !links.is_empty() {
@@ -239,7 +263,11 @@ pub fn emit(e: &Entity, path: &str, fields: &Fields) -> String {
 /// in `<…>` when it holds a space or a parenthesis. A target whose template cannot place the key (a slice past its
 /// end) is linked by the key alone, which `check` reports.
 pub fn link_target(f: &Field, path: &str, key: &str) -> String {
-    let Some(target) = f.target_file.as_ref().and_then(|t| t.path_of(key)) else { return format!("{key}.md") };
+    link_to(f.target_file.as_ref().and_then(|t| t.path_of(key)).as_deref(), path, key)
+}
+
+fn link_to(target: Option<&str>, path: &str, key: &str) -> String {
+    let Some(target) = target else { return format!("{key}.md") };
     let rel = link_from(path, &format!("/{target}"));
     if rel.contains([' ', '(', ')', '<', '>']) { format!("<{rel}>") } else { rel }
 }

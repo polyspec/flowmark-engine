@@ -38,9 +38,17 @@ erDiagram
         text author
         text body "body"
     }
+    notice_comment {
+        %% file {post}/comments/{id}.md
+        timekey id PK
+        text author
+        text body "body"
+    }
     board ||--o{ post : board
     post ||--o{ comment : post
     comment |o--o{ comment : parent
+    post ||--o{ notice_comment : post
+    notice_comment |o--o{ notice_comment : parent
 ```
 
 ```mermaid

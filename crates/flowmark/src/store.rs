@@ -369,11 +369,52 @@ impl Store {
             for (old, new, by) in &tk.renamed {
                 map.insert(old.as_str(), (new.as_str(), *by));
             }
+            // a record placed under its owner moves with it: the links to it are written again where they differ
+            if t.file.owner().is_some() {
+                for k in &tk.changed {
+                    map.entry(k.as_str()).or_insert((k.as_str(), "moved"));
+                }
+            }
             if map.is_empty() {
                 continue;
             }
+            // the records placed under a renamed owner: their folder follows it (§4.4, §11.2)
+            for x in
+                self.schema.entities.iter().filter(|x| {
+                    x.file.owner().and_then(|o| x.field(o)).is_some_and(|f| f.ty == Type::Ref(t.name.clone()))
+                })
+            {
+                for (old, new, by) in &tk.renamed {
+                    let (Some(from), Some(to)) = (x.file.owner_dir(old), x.file.owner_dir(new)) else { continue };
+                    let (pf, pt) = (self.root.join(&from), self.root.join(&to));
+                    // a folder already at the new place is not merged into: its records stay, and are reported
+                    if !pf.is_dir() || pt.exists() {
+                        continue;
+                    }
+                    if dry {
+                        return Ok((true, out));
+                    }
+                    if let Some(up) = pt.parent() {
+                        fs::create_dir_all(up).map_err(|err| Error::io(up, "create_dir", err))?;
+                    }
+                    fs::rename(&pf, &pt).map_err(|err| Error::io(&pf, "rename", err))?;
+                    out.push(Relink {
+                        entity: x.name.clone(),
+                        key: to.clone(),
+                        field: x.file.owner().unwrap_or_default().to_string(),
+                        from: old.clone(),
+                        to: new.clone(),
+                        by,
+                    });
+                }
+            }
             for x in &self.schema.entities {
-                for f in x.fields.iter().filter(|f| f.ty == Type::Ref(t.name.clone())) {
+                // an owner's key is the path's, which the folder's move above settles
+                for f in x
+                    .fields
+                    .iter()
+                    .filter(|f| f.ty == Type::Ref(t.name.clone()) && x.file.owner() != Some(f.name.as_str()))
+                {
                     let mut keys: Vec<String> = self.with_index_now(x, |ix| {
                         let by = ix.lookup.refs.get(&f.name);
                         map.keys().flat_map(|old| by.and_then(|m| m.get(*old)).into_iter().flatten().cloned()).collect()
@@ -388,11 +429,13 @@ impl Store {
                         }) else {
                             continue;
                         };
-                        let Ok(mut fields) = record::parse(x, &text) else { continue };
+                        let Ok(mut fields) = record::parse_at(x, &rel, &text) else { continue };
                         let Some(v) = fields.get_mut(&f.name) else { continue };
                         let mut moved = Vec::new();
                         let mut relink = |s: &mut String| {
-                            if let Some((new, by)) = map.get(s.as_str()) {
+                            if let Some((new, by)) = map.get(s.as_str())
+                                && s != new
+                            {
                                 moved.push((s.clone(), new.to_string(), *by));
                                 *s = new.to_string();
                             }
@@ -408,8 +451,8 @@ impl Store {
                             }
                             _ => continue,
                         }
-                        let text2 = with_links(&text, &record::emit(x, &rel, &fields))
-                            .unwrap_or_else(|| record::emit(x, &rel, &fields));
+                        let standard = self.emit(x, &rel, &fields)?;
+                        let text2 = with_links(&text, &standard).unwrap_or(standard);
                         if text2 != text {
                             if dry {
                                 return Ok((true, out));
@@ -447,8 +490,8 @@ impl Store {
                 }) else {
                     continue;
                 };
-                let Ok(fields) = record::parse(x, &text) else { continue };
-                let Some(text2) = with_links(&text, &record::emit(x, &rel, &fields)) else { continue };
+                let Ok(fields) = record::parse_at(x, &rel, &text) else { continue };
+                let Some(text2) = with_links(&text, &self.emit(x, &rel, &fields)?) else { continue };
                 if text2 != text {
                     fsio::replace(&self.root, &self.root.join(&rel), text2.as_bytes())?;
                 }
@@ -496,7 +539,7 @@ impl Store {
                 }
                 for k in &ix.lookup.misplaced {
                     if let Some(x) = ix.entries.get(k) {
-                        let want = e.file.path_of(k).unwrap_or_default();
+                        let want = x.front.as_ref().ok().and_then(|f| e.path_for(k, f)).unwrap_or_default();
                         rows.push((
                             x.path.clone(),
                             "misplaced",
@@ -603,7 +646,13 @@ impl Store {
     /// The path of a record, after checking the key (a key is a file name, so it is checked before any path use).
     pub(crate) fn path_of(&self, e: &Entity, key: &str) -> Result<(String, PathBuf)> {
         key::check(e.key_kind, key).map_err(|rule| invalid(key, &e.key_name, rule))?;
-        let rel = e.file.path_of(key).ok_or_else(|| invalid(key, &e.key_name, "key_template"))?;
+        // a record placed under its owner is found where the index has it: its key alone does not place it
+        let rel = if e.file.owner().is_some() {
+            self.with_index_now(e, |ix| ix.entries.get(key).map(|x| x.path.clone()))?
+                .ok_or_else(|| Error::NotFound { entity: e.name.clone(), key: key.to_string() })?
+        } else {
+            e.file.path_of(key).ok_or_else(|| invalid(key, &e.key_name, "key_template"))?
+        };
         let p = self.root.join(&rel);
         Ok((rel, p))
     }
@@ -611,7 +660,10 @@ impl Store {
     /// The text of a record, or `None` when there is no file of exactly that name (a case-insensitive file system
     /// would open `f1234.md` for `F1234.md`).
     fn read_text(&self, e: &Entity, key: &str) -> Result<Option<(String, String)>> {
-        let (rel, p) = self.path_of(e, key)?;
+        let (rel, p) = match self.path_of(e, key) {
+            Err(Error::NotFound { .. }) => return Ok(None),
+            r => r?,
+        };
         let text = match fs::read(&p) {
             Ok(b) => b,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -646,7 +698,12 @@ impl Store {
         let Some((rel, text)) = self.read_text(e, key)? else {
             return Err(Error::NotFound { entity: e.name.clone(), key: key.to_string() });
         };
-        record::parse(e, &text).map_err(|m| Error::Malformed { path: rel, line: m.line, col: m.col, rule: m.rule })
+        record::parse_at(e, &rel, &text).map_err(|m| Error::Malformed {
+            path: rel,
+            line: m.line,
+            col: m.col,
+            rule: m.rule,
+        })
     }
 
     pub fn get(&self, entity: &str, key: &str) -> Result<Record> {
@@ -656,15 +713,45 @@ impl Store {
         Ok(Record { key: key.to_string(), fields: self.read_fields(e, key)? })
     }
 
+    /// The text of the record at `rel` (`record::emit_with`): a reference's link goes to where the index has its
+    /// target when the target is placed under its owner.
+    pub(crate) fn emit(&self, e: &Entity, rel: &str, fields: &Fields) -> Result<String> {
+        let mut placed: HashMap<(String, String), Option<String>> = HashMap::new();
+        for f in &e.fields {
+            let Type::Ref(t) = &f.ty else { continue };
+            let te = self.entity(t)?;
+            if te.file.owner().is_none() {
+                continue;
+            }
+            let keys: Vec<String> = match fields.get(&f.name) {
+                Some(Value::Str(k)) => vec![k.clone()],
+                Some(Value::List(x)) => {
+                    x.iter().filter_map(|v| if let Value::Str(k) = v { Some(k.clone()) } else { None }).collect()
+                }
+                _ => continue,
+            };
+            let paths = self.with_index_now(te, |ix| {
+                keys.iter().map(|k| ix.entries.get(k).map(|x| x.path.clone())).collect::<Vec<_>>()
+            })?;
+            for (k, p) in keys.into_iter().zip(paths) {
+                placed.insert((f.name.clone(), k), p);
+            }
+        }
+        Ok(record::emit_with(e, rel, fields, &|f, k| match placed.get(&(f.name.clone(), k.to_string())) {
+            Some(p) => p.clone(),
+            None => f.target_file.as_ref().and_then(|t| t.path_of(k)),
+        }))
+    }
+
     /// The file text of fields, refused when reading it back would not give the same fields (K5): a section text
     /// that holds a declared `## ` title, a body that starts with `# `, blank lines at either end of a text.
     fn render(&self, e: &Entity, key: &str, f: &Fields) -> Result<String> {
         if let Some((field, rule)) = value::validate(&self.schema, e, f).into_iter().next() {
             return Err(Error::Invalid { key: key.to_string(), field, rule });
         }
-        let path = e.file.path_of(key).ok_or_else(|| invalid(key, "", "key_template"))?;
-        let text = record::emit(e, &path, f);
-        match record::parse(e, &text) {
+        let path = e.path_for(key, f).ok_or_else(|| invalid(key, "", "key_template"))?;
+        let text = self.emit(e, &path, f)?;
+        match record::parse_at(e, &path, &text) {
             Ok(back) if back == *f => Ok(text),
             back => {
                 // the field that does not come back as it went in
@@ -683,7 +770,7 @@ impl Store {
     fn key_taken(&self, e: &Entity, key: &str) -> Result<bool> {
         // a watched store looks the folded key up: the index holds the key of every record file in the entity's
         // folder, so this finds what the folders on the path would, and a case variant held elsewhere besides
-        if self.cache.is_some() {
+        if self.cache.is_some() || e.file.owner().is_some() {
             let folded = key.to_ascii_lowercase();
             return self.with_index_now(e, |ix| ix.lookup.folded.contains_key(&folded));
         }
@@ -816,7 +903,8 @@ impl Store {
                         return Err(invalid(k, &e.key_name, "unique"));
                     }
                     let text = self.render(e, k, &fields)?;
-                    let (_, p) = self.path_of(e, k)?;
+                    let p =
+                        self.root.join(e.path_for(k, &fields).ok_or_else(|| invalid(k, &e.key_name, "key_template"))?);
                     if !fsio::create_new(&self.root, &p, text.as_bytes())? {
                         return Err(invalid(k, &e.key_name, "unique"));
                     }
@@ -837,7 +925,9 @@ impl Store {
                             continue;
                         }
                         let text = self.render(e, &k, &fields)?;
-                        let (_, p) = self.path_of(e, &k)?;
+                        let p = self
+                            .root
+                            .join(e.path_for(&k, &fields).ok_or_else(|| invalid(&k, &e.key_name, "key_template"))?);
                         if fsio::create_new(&self.root, &p, text.as_bytes())? {
                             break Ok(k);
                         }
@@ -850,7 +940,9 @@ impl Store {
                         let k = key::new_timekey(SystemTime::now(), after.as_deref())
                             .map_err(|err| Error::io(&self.root, "random", std::io::Error::other(err.to_string())))?;
                         let text = self.render(e, &k, &fields)?;
-                        let (_, p) = self.path_of(e, &k)?;
+                        let p = self
+                            .root
+                            .join(e.path_for(&k, &fields).ok_or_else(|| invalid(&k, &e.key_name, "key_template"))?);
                         // a taken key is drawn again, after it (§5)
                         if fsio::create_new(&self.root, &p, text.as_bytes())? {
                             break Ok(k);
@@ -888,6 +980,12 @@ impl Store {
                         actual: cur.get(k).cloned(),
                     });
                 }
+            }
+            // the owner's key is the record's path: changing it would move the file (K3, §4.4)
+            if let Some(o) = e.file.owner()
+                && patch.get(o).is_some_and(|v| norm(v.as_ref()) != norm(cur.get(o)))
+            {
+                return Err(invalid(key, o, "owner_fixed"));
             }
             let mut new = cur.clone();
             for (k, v) in patch {
@@ -1028,10 +1126,14 @@ impl Store {
     /// True when walking the template's folders in name order visits keys in key order (§10): no bucket, and slices
     /// that follow each other from the key's start (a timekey may skip its fixed `-` at 8 and 15).
     fn key_ordered(e: &Entity) -> bool {
+        // a folder that holds another entity's records too is read through the index
+        if e.shares_folder() {
+            return false;
+        }
         let mut end = 0;
         for p in &e.file.parts {
             match p {
-                Part::Bucket => return false,
+                Part::Bucket | Part::Owner(_) => return false,
                 Part::Slice(a, b) => {
                     let gap_ok = *a == end || (e.key_kind == KeyKind::Time && (end..*a).all(|i| i == 8 || i == 15));
                     if !gap_ok {

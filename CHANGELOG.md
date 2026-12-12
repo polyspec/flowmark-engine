@@ -5,6 +5,11 @@ board's timings on each platform (see README, CI and releases).
 
 ## Unreleased
 
+- A record can be placed beside its owner: a template that starts with a required reference of the entity
+  (`{post}/comments/{id}.md`) puts the record in the folder named as its owner's file, `posts/…/{id}/comments/`
+  beside `posts/…/{id}.md`. The owner is the path's and is not
+  written in the file; it cannot change; when the owner is renamed by hand, its records' folder follows it, and the
+  links to them are written again. Entities may share a folder when no path is both theirs.
 - A watch starts once a cookie has come back: on macOS a stream just started could deliver a cookie before a
   change made earlier, so a read right after the watch started might miss that change.
 

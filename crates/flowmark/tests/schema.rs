@@ -48,6 +48,34 @@ fn accepts_the_base_schema() {
     assert_eq!(item.file.path_of("T14-1").unwrap(), "items/T14-1.md");
 }
 
+/// A board, and a notice whose template is `tpl` and whose reference to its board is drawn as `rel`.
+fn owned(rel: &str, tpl: &str) -> String {
+    format!(
+        "erDiagram\n    board {{\n        %% file boards/{{id}}.md\n        key id PK\n    }}\n    notice {{\n        %% file {tpl}\n        key id PK\n    }}\n    board {rel} notice : board\n"
+    )
+}
+
+#[test]
+fn a_record_may_be_placed_under_its_owner() {
+    // a post placed by its time, and its comments beside its file
+    let er = "erDiagram\n    post {\n        %% file posts/{id:0..4}/{id}.md\n        key id PK\n    }\n    comment {\n        %% file {post}/comments/{id}.md\n        key id PK\n    }\n    post ||--o{ comment : post\n";
+    let s = Schema::from_er(er, 1).unwrap();
+    let (post, comment) = (s.entity("post").unwrap(), s.entity("comment").unwrap());
+    assert_eq!(comment.file.owner(), Some("post"));
+    assert_eq!(comment.file.folder(), "posts");
+    assert_eq!(post.file.path_of("2026-a").as_deref(), Some("posts/2026/2026-a.md"));
+    assert_eq!(comment.file.path_with("C1", Some("2026-a")).as_deref(), Some("posts/2026/2026-a/comments/C1.md"));
+    assert_eq!(comment.file.path_of("C1"), None, "the owner is needed");
+    assert_eq!(comment.file.owner_dir("2026-a").as_deref(), Some("posts/2026/2026-a"));
+    // each path is one entity's
+    assert_eq!(comment.file.match_path("posts/2026/2026-a/comments/C1.md"), Some(("C1".into(), Some("2026-a".into()))));
+    assert_eq!(post.file.match_path("posts/2026/2026-a/comments/C1.md"), None);
+    assert_eq!(post.file.match_path("posts/2026/2026-a.md"), Some(("2026-a".into(), None)));
+    assert_eq!(comment.file.match_path("posts/2026/2026-a.md"), None);
+    assert_eq!(comment.file.match_path("posts/2026/2026-a/other/C1.md"), None);
+    assert_eq!(comment.file.match_path("posts/1999/2026-a/comments/C1.md"), None, "not where the post is");
+}
+
 #[test]
 fn a_slugkey_entity_takes_its_keys_from_its_heading() {
     let s = Schema::from_er(&body("        text title \"heading\"\n", "").replace("key id PK", "slugkey id PK"), 1)
@@ -143,6 +171,22 @@ fn rejects_each_er_rule() {
         ),
         ("trailing remark", body("        text a %% x\n", ""), Rule::Syntax),
         ("two entities one folder", other_folder, Rule::FolderShared),
+        ("owner optional", owned("|o--o{", "{board}/notices/{id}.md"), Rule::Owner),
+        ("owner a list", owned("}o--o{", "{board}/notices/{id}.md"), Rule::Owner),
+        ("owner within a segment", owned("||--o{", "x{board}/notices/{id}.md"), Rule::Template),
+        ("owner not first", owned("||--o{", "boards/{board}/notices/{id}.md"), Rule::Template),
+        ("owner as the file", owned("||--o{", "{board}.md"), Rule::Template),
+        ("owner twice", owned("||--o{", "{board}/{board}/{id}.md"), Rule::Template),
+        (
+            "owner under an owner",
+            format!("{}    top {{\n        %% file tops/{{id}}.md\n        key id PK\n    }}\n    sub {{\n        %% file {{board}}/subs/{{id}}.md\n        key id PK\n    }}\n    board ||--o{{ sub : board\n", owned("||--o{", "{board}/notices/{id}.md")).replace("%% file tops/{id}.md", "%% file tops/{id}.md").replace("    sub {\n        %% file {board}/subs/{id}.md", "    sub {\n        %% file {notice}/subs/{id}.md").replace("board ||--o{ sub : board", "notice ||--o{ sub : notice"),
+            Rule::Owner,
+        ),
+        (
+            "a path of both entities",
+            format!("{}    other {{\n        %% file boards/{{id}}/x/{{id}}.md\n        key id PK\n    }}\n", owned("||--o{", "{board}/x/{id}.md")),
+            Rule::FolderShared,
+        ),
         ("entity twice", twice, Rule::EntityTwice),
         ("quote inside a comment", body("        text a \"x \"y\" z\"\n", ""), Rule::Syntax),
         ("upper-case name", body("        text Name\n", ""), Rule::Syntax),

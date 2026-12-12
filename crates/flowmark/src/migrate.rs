@@ -117,12 +117,13 @@ fn plan_entity(s: &Store, old_schema: &Schema, oe: &Entity, ne: &Entity, plan: &
         .flat_map(|m| m.renames.iter().map(move |(o, n)| (m.field.as_str(), o.as_str(), n.as_str())))
         .collect();
     let _ = old_schema;
-    let mut rows = w.records;
+    // in a folder that entities share, only this entity's files
+    let mut rows: Vec<(String, String)> = w.records.into_iter().filter(|(rel, _)| oe.claims(rel)).collect();
     rows.sort();
     for (rel, key) in rows {
         let p = s.root.join(&rel);
         let text = fs::read_to_string(&p).map_err(|e| Error::io(&p, "read", e))?;
-        let old = match record::parse(oe, &text) {
+        let old = match record::parse_at(oe, &rel, &text) {
             Ok(f) => f,
             Err(m) => {
                 plan.refusals.push(refusal(&ne.name, &key, "", &format!("malformed:{}:{}", m.line, m.rule)));
@@ -178,11 +179,11 @@ fn plan_entity(s: &Store, old_schema: &Schema, oe: &Entity, ne: &Entity, plan: &
         if !ok {
             continue;
         }
-        let Some(to) = ne.file.path_of(&key) else {
+        let Some(to) = ne.path_for(&key, &new) else {
             plan.refusals.push(refusal(&ne.name, &key, "", "key_template"));
             continue;
         };
-        let new_text = record::emit(ne, &to, &new);
+        let new_text = s.emit(ne, &to, &new)?;
         if to != rel {
             let linked = ne.fields.iter().any(|f| {
                 matches!(f.place, Place::Section(_) | Place::Body)
