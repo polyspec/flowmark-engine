@@ -283,7 +283,32 @@ fn link_line(l: &str) -> Option<(&str, Result<String, &'static str>)> {
     let target = target.strip_prefix('<').and_then(|t| t.strip_suffix('>')).unwrap_or(target);
     let file = target.rsplit('/').next().unwrap_or(target);
     let Some(key) = file.strip_suffix(".md").filter(|k| !k.is_empty()) else { return Some((name, Err("link_path"))) };
-    Some((name, if key == label { Ok(key.to_string()) } else { Err("link_label") }))
+    // the engine writes a key as it is, in NFC; a link written percent-encoded or in NFD names the same key (§11.1)
+    let key = crate::key::nfc(&percent_decoded(key)).into_owned();
+    Some((name, if key == crate::key::nfc(label) { Ok(key) } else { Err("link_label") }))
+}
+
+/// `%XX` escapes decoded, when they spell UTF-8; the text as it is otherwise.
+fn percent_decoded(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains('%') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%'
+            && let (Some(h), Some(l)) = (b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex))
+        {
+            out.push((h * 16 + l) as u8);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_or(std::borrow::Cow::Borrowed(s), std::borrow::Cow::Owned)
 }
 
 /// The relative links of a text (§6): markdown links whose target is neither root-relative (`/…`), a fragment

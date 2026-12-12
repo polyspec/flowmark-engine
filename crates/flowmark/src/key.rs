@@ -4,22 +4,74 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::schema::KeyKind;
 
-/// Names that Windows gives to devices (with any extension), and `index`, the collection's own file (§5).
+/// Names that Windows gives to devices (with any extension), and `index`, the collection's own file (§5). Windows
+/// takes the superscript digits for `com` and `lpt` too.
 const RESERVED: &[&str] = &[
-    "index", "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
-    "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    "index",
+    "con",
+    "prn",
+    "aux",
+    "nul",
+    "com1",
+    "com2",
+    "com3",
+    "com4",
+    "com5",
+    "com6",
+    "com7",
+    "com8",
+    "com9",
+    "lpt1",
+    "lpt2",
+    "lpt3",
+    "lpt4",
+    "lpt5",
+    "lpt6",
+    "lpt7",
+    "lpt8",
+    "lpt9",
+    "com\u{b9}",
+    "com\u{b2}",
+    "com\u{b3}",
+    "lpt\u{b9}",
+    "lpt\u{b2}",
+    "lpt\u{b3}",
 ];
 
 /// Lower-case Crockford base32: no `i`, `l`, `o`, `u`, so a key read aloud or on a case-insensitive file system
 /// is the same key.
 const CROCKFORD: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
+/// A character a key may hold besides `.` and `-` (§5): a letter, a digit or a combining mark of any script. Every
+/// character that some file system refuses or reads otherwise (`/ \ : * ? " < > |`, controls, spaces, format
+/// characters) is none of these.
+pub fn is_key_char(c: char) -> bool {
+    c.is_alphanumeric() || unicode_normalization::char::is_combining_mark(c)
+}
+
+/// A name in NFC, the one form a key has (§5): macOS keeps a name in the form it was given (NFD from a copy, a zip
+/// or rsync), Linux and Windows keep any form as it is, and the two forms of one name are the same key.
+pub fn nfc(s: &str) -> std::borrow::Cow<'_, str> {
+    use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
+    if s.is_ascii() || is_nfc_quick(s.chars()) == IsNormalized::Yes {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        std::borrow::Cow::Owned(s.nfc().collect())
+    }
+}
+
+/// A key as uniqueness compares it (§5): NFC, upper case, then lower case. Two keys equal here could be one file on
+/// a file system that folds case (macOS, Windows), so a store holds at most one of them. Going through upper case
+/// folds more than lower case alone (`ς` and `σ`, `ß` and `ss`): a fold that is too wide refuses a key that some
+/// file system would have kept apart, which is safe; one too narrow would let two records share a file.
+pub fn fold(k: &str) -> String {
+    if k.is_ascii() { k.to_ascii_lowercase() } else { nfc(&nfc(k).to_uppercase().to_lowercase()).into_owned() }
+}
+
 /// Why a user key is refused, if it is.
 pub fn check_user(k: &str) -> Result<(), &'static str> {
     let mut c = k.chars();
-    if !matches!(c.next(), Some(c) if c.is_ascii_alphanumeric())
-        || !c.all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
-    {
+    if !matches!(c.next(), Some(c) if c.is_alphanumeric()) || !c.all(|c| is_key_char(c) || c == '.' || c == '-') {
         return Err("key_syntax");
     }
     if k.len() > 128 {
@@ -28,7 +80,10 @@ pub fn check_user(k: &str) -> Result<(), &'static str> {
     if k.ends_with('.') || k.contains("..") {
         return Err("key_dot");
     }
-    let stem = k.split('.').next().unwrap_or(k).to_ascii_lowercase();
+    if nfc(k) != k {
+        return Err("key_nfc");
+    }
+    let stem = k.split('.').next().unwrap_or(k).to_lowercase();
     if RESERVED.contains(&stem.as_str()) {
         return Err("key_reserved");
     }
@@ -38,26 +93,33 @@ pub fn check_user(k: &str) -> Result<(), &'static str> {
 /// The longest slug the engine makes, so that a numbered one stays within a key's 128 bytes.
 pub const SLUG_MAX: usize = 64;
 
-/// The key a `slugkey` record takes from its heading (§5): the heading in ASCII (other scripts transliterated),
-/// lower case, each run of other characters one `-`, at most `SLUG_MAX` bytes, cut at a `-` where it can be. An
-/// empty slug is `untitled`, and a reserved one takes `-1`, so that the result is always a valid key.
+/// The key a `slugkey` record takes from its heading (§5): the heading in NFC and lower case, its letters, digits
+/// and marks of any script kept, each run of other characters one `-`, at most `SLUG_MAX` bytes, cut at a `-` where
+/// it can be and always on a character's boundary. An empty slug is `untitled`, and a reserved one takes `-1`, so
+/// that the result is always a valid key.
 pub fn slug(heading: &str) -> String {
-    let ascii = deunicode::deunicode(heading).to_ascii_lowercase();
+    let lower = nfc(heading).to_lowercase();
     let mut out = String::new();
-    for c in ascii.chars() {
-        if c.is_ascii_alphanumeric() {
+    for c in lower.chars() {
+        if is_key_char(c) && !(out.is_empty() && !c.is_alphanumeric()) {
             out.push(c);
         } else if !out.is_empty() && !out.ends_with('-') {
             out.push('-');
         }
     }
     if out.len() > SLUG_MAX {
-        let cut = out[..SLUG_MAX].rfind('-').filter(|&i| i > SLUG_MAX / 2).unwrap_or(SLUG_MAX);
+        let mut end = SLUG_MAX;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        let cut = out[..end].rfind('-').filter(|&i| i > SLUG_MAX / 2).unwrap_or(end);
         out.truncate(cut);
     }
     while out.ends_with('-') {
         out.pop();
     }
+    // lower case may decompose (`İ` is `i` and a dot above): the key is NFC
+    let mut out = nfc(&out).into_owned();
     if out.is_empty() {
         out = "untitled".into();
     }

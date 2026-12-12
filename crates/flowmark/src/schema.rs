@@ -274,6 +274,8 @@ impl Template {
 
     /// The key and the owner's key of the record file at `rel`, when `rel` is a path this template makes.
     pub fn match_path(&self, rel: &str) -> Option<(String, Option<String>)> {
+        // a path is compared in NFC: a name in NFD is the same name (§5)
+        let rel = &*crate::key::nfc(rel);
         let key = rel.rsplit('/').next()?.strip_suffix(".md")?;
         let owner = match &self.under {
             None => None,

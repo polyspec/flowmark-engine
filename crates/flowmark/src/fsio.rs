@@ -227,6 +227,36 @@ pub fn replace(root: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The path under `root` of `rel` (NFC, `/` separated) as the disk spells it: a name written in NFD (by a copy from
+/// macOS, a zip, rsync) is the same name (§5). macOS opens either form by the other; Linux and Windows do not, so
+/// a segment not found as it is spelt is looked for in its folder by its NFC form. `rel` itself when no folder holds
+/// another form (the path does not exist, or exists as spelt).
+pub fn on_disk(root: &Path, rel: &str) -> String {
+    if rel.is_ascii() || root.join(rel).exists() {
+        return rel.to_string();
+    }
+    let mut dir = root.to_path_buf();
+    let mut out: Vec<String> = Vec::new();
+    for seg in rel.split('/') {
+        let found = if dir.join(seg).exists() {
+            seg.to_string()
+        } else {
+            let other = fs::read_dir(&dir).ok().and_then(|it| {
+                it.filter_map(|x| x.ok())
+                    .filter_map(|x| x.file_name().into_string().ok())
+                    .find(|n| crate::key::nfc(n) == seg)
+            });
+            match other {
+                Some(n) => n,
+                None => return rel.to_string(),
+            }
+        };
+        dir.push(&found);
+        out.push(found);
+    }
+    out.join("/")
+}
+
 /// Remove `target`, then each folder above it that is left empty, up to (not including) `stop`.
 pub fn remove(target: &Path, stop: &Path) -> Result<()> {
     fs::remove_file(target).map_err(|e| Error::io(target, "remove", e))?;
@@ -281,7 +311,8 @@ pub fn walk(root: &Path, folder: &str) -> Result<Walk> {
             } else if let Some(key) = name.strip_suffix(".md")
                 && name != "index.md"
             {
-                out.records.push((r, key.to_string()));
+                // a name in NFD (a copy from macOS, a zip) is the key in NFC (§5)
+                out.records.push((r, crate::key::nfc(key).into_owned()));
             }
         }
     }

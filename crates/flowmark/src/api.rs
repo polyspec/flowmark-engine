@@ -90,6 +90,11 @@ fn s<'a>(args: &'a Json, name: &str) -> Result<&'a str> {
     args.get(name).and_then(Json::as_str).ok_or_else(|| arg_err(name, "required_string"))
 }
 
+/// A key argument in NFC: a caller on macOS may spell a key as a file name it read there, in NFD (§5).
+fn key_arg<'a>(args: &'a Json, name: &str) -> Result<std::borrow::Cow<'a, str>> {
+    s(args, name).map(crate::key::nfc)
+}
+
 fn obj<'a>(args: &'a Json, name: &str, required: bool) -> Result<Option<&'a Map<String, Json>>> {
     match args.get(name) {
         None | Some(Json::Null) if !required => Ok(None),
@@ -250,7 +255,7 @@ pub fn call(store: &Store, op: &str, args: &Json) -> Result<Json> {
     match op {
         "schema" => Ok(schema_json(&store.schema)),
         "get" => {
-            let (entity, key) = (s(args, "entity")?, s(args, "key")?);
+            let (entity, key) = (s(args, "entity")?, &*key_arg(args, "key")?);
             let r = store.get(entity, key)?;
             Ok(record_json(self::entity(store, entity, key)?, &r.key, &r.fields))
         }
@@ -319,16 +324,16 @@ pub fn call(store: &Store, op: &str, args: &Json) -> Result<Json> {
             })?;
             let key = match args.get("key") {
                 None | Some(Json::Null) => None,
-                Some(Json::String(k)) => Some(k.as_str()),
+                Some(Json::String(k)) => Some(crate::key::nfc(k)),
                 _ => return Err(arg_err("key", "string")),
             };
             let m = obj(args, "fields", true)?.ok_or_else(|| arg_err("fields", "object"))?;
-            let fields = read_fields(e, key.unwrap_or(""), m)?;
-            let key = store.insert(entity, key, fields)?;
+            let fields = read_fields(e, key.as_deref().unwrap_or(""), m)?;
+            let key = store.insert(entity, key.as_deref(), fields)?;
             Ok(json!({ "key": key }))
         }
         "update" => {
-            let (entity, key) = (s(args, "entity")?, s(args, "key")?);
+            let (entity, key) = (s(args, "entity")?, &*key_arg(args, "key")?);
             let e = store.schema.entity(entity).ok_or_else(|| Error::Invalid {
                 key: key.into(),
                 field: entity.into(),
@@ -340,7 +345,7 @@ pub fn call(store: &Store, op: &str, args: &Json) -> Result<Json> {
             Ok(json!({ "outcome": if out == Outcome::Changed { "changed" } else { "unchanged" } }))
         }
         "delete" => {
-            let (entity, key) = (s(args, "entity")?, s(args, "key")?);
+            let (entity, key) = (s(args, "entity")?, &*key_arg(args, "key")?);
             let e = store.schema.entity(entity).ok_or_else(|| Error::Invalid {
                 key: key.into(),
                 field: entity.into(),
@@ -351,7 +356,7 @@ pub fn call(store: &Store, op: &str, args: &Json) -> Result<Json> {
             Ok(json!({ "deleted": key }))
         }
         "links" => {
-            let (entity, key) = (s(args, "entity")?, s(args, "key")?);
+            let (entity, key) = (s(args, "entity")?, &*key_arg(args, "key")?);
             Ok(json!(
                 store
                     .links(entity, key)?
@@ -361,7 +366,7 @@ pub fn call(store: &Store, op: &str, args: &Json) -> Result<Json> {
             ))
         }
         "referrers" => {
-            let (entity, key) = (s(args, "entity")?, s(args, "key")?);
+            let (entity, key) = (s(args, "entity")?, &*key_arg(args, "key")?);
             Ok(json!(
                 store
                     .referrers(entity, key)?
@@ -371,7 +376,7 @@ pub fn call(store: &Store, op: &str, args: &Json) -> Result<Json> {
             ))
         }
         "tree" => {
-            let (entity, key, field) = (s(args, "entity")?, s(args, "key")?, s(args, "field")?);
+            let (entity, key, field) = (s(args, "entity")?, &*key_arg(args, "key")?, s(args, "field")?);
             Ok(json!(
                 store
                     .tree(entity, key, field)?
@@ -381,7 +386,7 @@ pub fn call(store: &Store, op: &str, args: &Json) -> Result<Json> {
             ))
         }
         "next" => {
-            let (entity, key) = (s(args, "entity")?, s(args, "key")?);
+            let (entity, key) = (s(args, "entity")?, &*key_arg(args, "key")?);
             let next = store.next(entity, key)?;
             Ok(json!(
                 next.iter()

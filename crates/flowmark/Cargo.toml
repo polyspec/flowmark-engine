@@ -10,7 +10,7 @@ getrandom = "0.4"
 serde_json = { version = "1", features = ["preserve_order"] }
 notify = "9"
 file-id = "0.2.3"
-deunicode = "1.6.2"
+unicode-normalization = "0.1.25"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
