@@ -808,7 +808,7 @@ erDiagram
         %% words verdict pass = 통과 | return = 돌려보냄
         timekey id PK
         enum verdict "optional, one of pass | return"
-        text title
+        text title "optional"
         text by
         int round "optional"
         text text "optional, body"
@@ -857,7 +857,7 @@ const TOLD: &str = r#"# 알림 끄기
 
 결정과 다르다.
 
-### 결정 · 다시 본다
+### 결정
 <a id="20261214-095600.000000-dddd"></a>
 "검토 · 자" · 2차 · 판정 통과
 "#;
@@ -912,13 +912,7 @@ fn a_flow_is_one_story_of_several_entities() {
     );
     assert_eq!(
         of("decision", d3),
-        fields(&[
-            ("card", s("K")),
-            ("title", s("다시 본다")),
-            ("verdict", s("pass")),
-            ("by", s("검토 · 자")),
-            ("round", Value::Int(2))
-        ])
+        fields(&[("card", s("K")), ("verdict", s("pass")), ("by", s("검토 · 자")), ("round", Value::Int(2))])
     );
     // a write there and back leaves the same bytes
     let to = |v: &str| Patch::from([("verdict".into(), Some(s(v)))]);
@@ -952,7 +946,7 @@ fn a_flow_is_one_story_of_several_entities() {
     let words = STORY.replace("line 결정 ·", "line 정함 ·");
     let st = reopen(root, &words);
     st.migrate().unwrap();
-    assert_eq!(read(root, "cards/K.md"), TOLD.replace("### 결정 ·", "### 정함 ·"));
+    assert_eq!(read(root, "cards/K.md"), TOLD.replace("### 결정", "### 정함"));
     assert_eq!(all(&st), rows);
 }
 

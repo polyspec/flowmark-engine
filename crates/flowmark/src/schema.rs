@@ -1131,7 +1131,7 @@ fn check_flows(entities: &[Entity]) -> Result<(), SchemaError> {
                 return bad(&t.part.before);
             }
             if let Some(f) = &t.part.field
-                && field(f).is_none_or(|f| f.optional || matches!(f.ty, Type::Ref(_)))
+                && field(f).is_none_or(|f| (f.optional && t.bare().is_none()) || matches!(f.ty, Type::Ref(_)))
             {
                 return bad(f);
             }

@@ -397,6 +397,7 @@ fn the_records_of_a_flow_say_how_they_read() {
     let e = "flow 흐름\n%% line 메모 · {title}\n%% under {by}";
     assert_eq!(code(d, e), "read");
     assert_eq!(code(d, "section 이벤트"), "read");
+    assert_eq!(code("flow 흐름\n%% line 결정 · {to}", e), "read", "a title that stands without its value");
     assert_eq!(code(d, "section 흐름"), "section_twice");
     assert_eq!(code("section 흐름", e), "section_twice");
     assert_eq!(
