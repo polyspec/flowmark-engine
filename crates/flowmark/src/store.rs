@@ -395,11 +395,7 @@ impl Store {
 
     fn disk_text(&self, rel: &str) -> Result<Option<String>> {
         let p = self.root.join(rel);
-        let bytes = match fs::read(&p) {
-            Ok(b) => b,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(Error::io(&p, "read", err)),
-        };
+        let Some(bytes) = fsio::there(&self.root, || fsio::read(&p))? else { return Ok(None) };
         String::from_utf8(bytes).map(Some).map_err(|u| Error::Malformed {
             path: rel.to_string(),
             line: 1,
@@ -1774,12 +1770,31 @@ erDiagram
 ```
 "#;
 
-    /// A person saves into the document during every write of the engine, each time at another moment of it: every
-    /// save and every write is there at the end. Not on Windows, where two files cannot change places in one step and
-    /// an instant before the rename remains (§9).
-    #[cfg(not(windows))]
+    /// A person's editor saves `next` over `was`: whether it did. Where it can only look and then put, as any editor
+    /// does on Windows, it may put its file over a write of the engine it has not seen.
+    fn save(mine: &Path, path: &Path, next: &str, was: &str) -> bool {
+        if cfg!(windows) {
+            let tmp = mine.join("tmp");
+            fs::write(&tmp, next).unwrap();
+            return fs::read_to_string(path).is_ok_and(|t| t == was) && fs::rename(&tmp, path).is_ok();
+        }
+        fsio::replace_same(mine, path, next.as_bytes(), was.as_bytes()).unwrap()
+    }
+
     #[test]
     fn saves_by_hand_and_writes_of_the_engine_lose_nothing() {
+        saves_and_writes();
+    }
+
+    #[test]
+    fn nor_where_two_files_cannot_change_places() {
+        fsio::NO_EXCHANGE.set(true);
+        saves_and_writes();
+    }
+
+    /// A person saves into the document during every write of the engine, each time at another moment of it: every
+    /// save and every write is there at the end.
+    fn saves_and_writes() {
         use std::sync::atomic::AtomicUsize;
         const WRITES: usize = 200;
         let dir = tempfile::tempdir().unwrap();
@@ -1804,10 +1819,11 @@ erDiagram
                     reached(&begun, n + 1);
                     std::thread::sleep(std::time::Duration::from_micros((n as u64 * 397) % 9000));
                     loop {
-                        let text = fs::read_to_string(&path).unwrap();
+                        // the engine may hold it aside for an instant
+                        let Ok(text) = fs::read_to_string(&path) else { continue };
                         let next = text.replacen(&format!("n: {n}\n"), &format!("n: {}\n", n + 1), 1);
                         assert_ne!(next, text, "save {n} is gone");
-                        if fsio::replace_same(mine.path(), &path, next.as_bytes(), text.as_bytes()).unwrap() {
+                        if save(mine.path(), &path, &next, &text) {
                             break;
                         }
                     }
@@ -1822,7 +1838,8 @@ erDiagram
             }
         });
         assert_eq!(st.get("card", "K").unwrap().fields["n"], Value::Int(WRITES as i64));
-        assert_eq!(st.count("decision", &[]).unwrap(), WRITES);
+        let left = st.count("decision", &[]).unwrap();
+        assert!(cfg!(windows) || left == WRITES, "{left} writes are left");
     }
     /// A save and a delete of one document at once: one of them wins, and the other is told. A delete never takes a
     /// save that it has not seen.
@@ -1850,7 +1867,7 @@ erDiagram
                     while (from.elapsed().as_nanos() as i64) < wait {
                         std::hint::spin_loop();
                     }
-                    fsio::replace_same(mine.path(), &path, next.as_bytes(), was.as_bytes()).unwrap()
+                    save(mine.path(), &path, &next, &was)
                 });
                 start.wait();
                 let deleted = match st.delete("card", &key, &n(0)) {
@@ -1870,5 +1887,29 @@ erDiagram
             deletes += u32::from(deleted);
         }
         println!("saves {saves} deletes {deletes} wait {wait}");
+    }
+
+    /// A writer that died with a document aside: the next look finds it, put back, unless a later one is there.
+    #[test]
+    fn a_document_left_aside_is_put_back() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("index.md"), INDEX).unwrap();
+        let st = Store::open(dir.path()).unwrap();
+        st.insert("card", Some("K"), Fields::from([("n".into(), Value::Int(7))])).unwrap();
+        let path = st.root.join("cards/K.md");
+        let text = fs::read_to_string(&path).unwrap();
+        let n = || st.get("card", "K").unwrap().fields["n"].clone();
+        for later in [false, true] {
+            assert_eq!(fsio::take(&st.root, &path, text.as_bytes()).unwrap(), Some(true));
+            assert!(!path.exists());
+            if later {
+                fs::write(&path, text.replace("n: 7", "n: 8")).unwrap();
+            }
+            assert_eq!(Store::open(dir.path()).unwrap().count("card", &[]).unwrap(), 1);
+            assert_eq!(n(), Value::Int(if later { 8 } else { 7 }));
+            assert!(path.exists());
+        }
+        st.delete("card", "K", &Patch::new()).unwrap();
+        assert_eq!((path.exists(), st.count("card", &[]).unwrap()), (false, 0));
     }
 }

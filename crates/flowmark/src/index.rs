@@ -335,6 +335,10 @@ fn front_of(e: &Entity, text: &str) -> std::result::Result<Fields, Malformed> {
 }
 
 fn read_entry(root: &Path, e: &Entity, rel: &str) -> Result<Option<Entry>> {
+    fsio::there(root, || read_entry_now(root, e, rel))
+}
+
+fn read_entry_now(root: &Path, e: &Entity, rel: &str) -> Result<Option<Entry>> {
     let p = root.join(rel);
     // stat before reading: a write after the stat makes the mtime newer, so the next scan reads the file again
     let (size, mtime_ns) = match stat(&p) {
@@ -342,11 +346,7 @@ fn read_entry(root: &Path, e: &Entity, rel: &str) -> Result<Option<Entry>> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(Error::io(&p, "stat", err)),
     };
-    let bytes = match fs::read(&p) {
-        Ok(b) => b,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(Error::io(&p, "read", err)),
-    };
+    let Some(bytes) = fsio::read(&p)? else { return Ok(None) };
     let id = file_id::get_file_id(&p).ok();
     Ok(Some(entry_of(e, rel, &bytes, size, mtime_ns, id)))
 }
@@ -398,6 +398,10 @@ fn rows_of(e: &Entity, rel: &str, text: &str) -> Vec<(String, Entry)> {
 
 /// Read the document at `rel`; `None` when it is gone. One that is not UTF-8 holds no record that can be read.
 fn read_rows(root: &Path, e: &Entity, rel: &str) -> Result<Option<Rows>> {
+    fsio::there(root, || read_rows_now(root, e, rel))
+}
+
+fn read_rows_now(root: &Path, e: &Entity, rel: &str) -> Result<Option<Rows>> {
     let p = root.join(rel);
     let gone = |err: &std::io::Error| err.kind() == std::io::ErrorKind::NotFound;
     let (size, mtime_ns) = match stat(&p) {
@@ -405,11 +409,7 @@ fn read_rows(root: &Path, e: &Entity, rel: &str) -> Result<Option<Rows>> {
         Err(err) if gone(&err) => return Ok(None),
         Err(err) => return Err(Error::io(&p, "stat", err)),
     };
-    let bytes = match fs::read(&p) {
-        Ok(b) => b,
-        Err(err) if gone(&err) => return Ok(None),
-        Err(err) => return Err(Error::io(&p, "read", err)),
-    };
+    let Some(bytes) = fsio::read(&p)? else { return Ok(None) };
     let rows = std::str::from_utf8(&bytes).map(|t| rows_of(e, rel, t)).unwrap_or_default();
     Ok(Some(Rows { size, mtime_ns, rows }))
 }

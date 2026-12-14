@@ -49,6 +49,7 @@ fn tmp_dir(root: &Path) -> PathBuf {
 /// Remove what a crashed writer left in `.flowmark/tmp/`. Called only while holding the lock: temporary files are
 /// written only under the lock, so every one found then belongs to a writer that did not finish (§9).
 pub fn clean_tmp(root: &Path) -> Result<()> {
+    put_back(root)?;
     let dir = tmp_dir(root);
     let entries = match fs::read_dir(&dir) {
         Ok(x) => x,
@@ -220,6 +221,123 @@ pub fn replace(root: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
     put(&tmp, target)
 }
 
+// ----- a file taken away, looked at, and then let go (§9) -----
+//
+// Where two files cannot change places in one step, and for a removal everywhere, the file in place is first moved
+// aside: whatever it was at that instant is then held, and nothing is ever written over. `.flowmark/turn` says it, so
+// that a writer that died in between is made good, and a reader does not take the file for gone: `<n>\n<path>`, with
+// `n` odd while a file is aside.
+
+fn aside(root: &Path) -> PathBuf {
+    root.join(STATE_DIR).join("aside")
+}
+
+fn turn(root: &Path) -> Result<(u64, String)> {
+    let p = root.join(STATE_DIR).join("turn");
+    let text = match fs::read_to_string(&p) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, String::new())),
+        Err(e) => return Err(Error::io(&p, "read", e)),
+    };
+    let (n, path) = text.split_once('\n').unwrap_or((&text, ""));
+    Ok((n.parse().unwrap_or(0), path.to_string()))
+}
+
+fn set_turn(root: &Path, n: u64, path: &str) -> Result<()> {
+    replace(root, &root.join(STATE_DIR).join("turn"), format!("{n}\n{path}").as_bytes())
+}
+
+/// Move `target` aside. `None` when it is not there; else whether it is the file that held `was`.
+pub(crate) fn take(root: &Path, target: &Path, was: &[u8]) -> Result<Option<bool>> {
+    let rel = target.strip_prefix(root).unwrap_or(target);
+    let (n, _) = turn(root)?;
+    set_turn(root, n + 1, &rel.to_string_lossy())?;
+    match fs::rename(target, aside(root)) {
+        Ok(()) => Ok(Some(fs::read(aside(root)).is_ok_and(|b| b == was))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            set_turn(root, n + 2, "")?;
+            Ok(None)
+        }
+        Err(e) => {
+            set_turn(root, n + 2, "")?;
+            Err(Error::io(target, "rename", e))
+        }
+    }
+}
+
+/// Let go of the file aside, with what is in place as it is.
+fn let_go(root: &Path) -> Result<()> {
+    match fs::remove_file(aside(root)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(Error::io(&aside(root), "remove", e)),
+        _ => {}
+    }
+    let (n, _) = turn(root)?;
+    set_turn(root, n + 1, "")
+}
+
+/// Put the file aside back, if one is, unless a later one is in its place by now, which stays. Under the lock.
+fn put_back(root: &Path) -> Result<()> {
+    let (n, path) = turn(root)?;
+    if n % 2 == 0 {
+        return Ok(());
+    }
+    let target = root.join(path);
+    match move_new(&aside(root), &target) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(Error::io(&target, "rename", e)),
+    }
+    let_go(root)
+}
+
+/// Move `from` to `to` unless `to` exists, which is `false`.
+fn move_new(from: &Path, to: &Path) -> io::Result<bool> {
+    let moved = match rename_no_replace(from, to) {
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            fs::hard_link(from, to).and_then(|()| fs::remove_file(from))
+        }
+        r => r,
+    };
+    match moved {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// What `look` finds in the store, with no file aside while it looked. A writer at it is waited for by its lock.
+pub fn steady<T>(root: &Path, look: impl Fn() -> T) -> Result<T> {
+    loop {
+        let (before, _) = turn(root)?;
+        if before % 2 == 0 {
+            let found = look();
+            if turn(root)?.0 == before {
+                return Ok(found);
+            }
+            continue;
+        }
+        let _lock = Lock::acquire(root)?;
+        put_back(root)?;
+    }
+}
+
+/// What `look` finds; that it finds nothing is asked again `steady`.
+pub fn there<T>(root: &Path, look: impl Fn() -> Result<Option<T>>) -> Result<Option<T>> {
+    match look()? {
+        Some(x) => Ok(Some(x)),
+        None => steady(root, look)?,
+    }
+}
+
+/// The bytes of a file; `None` when there is none.
+pub fn read(p: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(p) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::io(p, "read", e)),
+    }
+}
+
 fn put(tmp: &Path, target: &Path) -> Result<()> {
     if let Err(e) = fs::rename(tmp, target) {
         let _ = fs::remove_file(tmp);
@@ -234,7 +352,8 @@ fn put(tmp: &Path, target: &Path) -> Result<()> {
 /// `replace`, when `target` still holds `was`; `Ok(false)` when it does not, and then it is left as it is.
 ///
 /// The two files change places in one step, and what came out is looked at: a file saved between a look and a rename
-/// would go unseen. Where the file system cannot exchange, the look is right before the rename.
+/// would go unseen. Where the file system cannot exchange, the file in place is taken away first (`take`), and the new
+/// one put only where there is none.
 pub fn replace_same(root: &Path, target: &Path, bytes: &[u8], was: &[u8]) -> Result<bool> {
     let holds = |p: &Path, what: &[u8]| fs::read(p).is_ok_and(|b| b == what);
     make_parents(target)?;
@@ -246,7 +365,28 @@ pub fn replace_same(root: &Path, target: &Path, bytes: &[u8], was: &[u8]) -> Res
     }
     match exchange(&tmp, target) {
         Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::Unsupported => return put(&tmp, target).map(|()| true),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            let same = match take(root, target, was)? {
+                Some(true) => move_new(&tmp, target).map_err(|e| Error::io(target, "rename", e))?,
+                Some(false) => {
+                    put_back(root)?;
+                    false
+                }
+                None => false,
+            };
+            if same {
+                if let Some(dir) = target.parent() {
+                    sync_dir(dir)?;
+                }
+            } else {
+                drop_tmp()?;
+            }
+            // put back already, or a later save is in place, or ours is
+            if turn(root)?.0 % 2 == 1 {
+                let_go(root)?;
+            }
+            return Ok(same);
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             drop_tmp()?;
             return Ok(false);
@@ -272,9 +412,19 @@ pub fn replace_same(root: &Path, target: &Path, bytes: &[u8], was: &[u8]) -> Res
     Ok(same)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Set by a test: this thread's files do not change places in one step, as on Windows.
+    pub static NO_EXCHANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Let two files change places in one step. `Unsupported` where the file system cannot.
 #[cfg(target_vendor = "apple")]
 fn exchange(a: &Path, b: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if NO_EXCHANGE.get() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
     use std::os::unix::ffi::OsStrExt;
     let a = std::ffi::CString::new(a.as_os_str().as_bytes())?;
     let b = std::ffi::CString::new(b.as_os_str().as_bytes())?;
@@ -287,6 +437,10 @@ fn exchange(a: &Path, b: &Path) -> io::Result<()> {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn exchange(a: &Path, b: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if NO_EXCHANGE.get() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
     use std::os::unix::ffi::OsStrExt;
     let a = std::ffi::CString::new(a.as_os_str().as_bytes())?;
     let b = std::ffi::CString::new(b.as_os_str().as_bytes())?;
@@ -299,8 +453,7 @@ fn exchange(a: &Path, b: &Path) -> io::Result<()> {
     unsupported_as_such(io::Error::last_os_error())
 }
 
-/// Windows has no such step: `ReplaceFileW`, which keeps what it replaced, leaves an instant with no file at all, seen
-/// as a record that is not there, and two of them at once fail (measured on Windows CI, 2026-12-14).
+/// Windows has none: `ReplaceFileW` leaves an instant with no file that no reader is told of, and two at once fail.
 #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
 fn exchange(_: &Path, _: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
@@ -345,32 +498,15 @@ pub fn remove(target: &Path, stop: &Path) -> Result<()> {
 /// `remove`, when `target` still holds `was`; `Ok(false)` when it does not, and then it is left as it is. The file is
 /// taken away whole first and looked at after, so that nothing saved meanwhile is removed unseen.
 pub fn remove_same(root: &Path, target: &Path, stop: &Path, was: &[u8]) -> Result<bool> {
-    let dir = tmp_dir(root);
-    fs::create_dir_all(&dir).map_err(|e| Error::io(&dir, "create_dir", e))?;
-    let out = dir.join(format!("{}-{}", std::process::id(), random_hex()));
-    match fs::rename(target, &out) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(Error::io(target, "remove", e)),
-    }
-    let same = fs::read(&out).is_ok_and(|b| b == was);
-    if !same {
-        // what a person saved goes back, unless a later save is there by now, which stays
-        match rename_no_replace(&out, target) {
-            Ok(()) => return Ok(false),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) if e.kind() == io::ErrorKind::Unsupported && !target.exists() => {
-                return fs::rename(&out, target).map(|()| false).map_err(|e| Error::io(target, "rename", e));
-            }
-            Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
-            Err(e) => return Err(Error::io(target, "rename", e)),
+    match take(root, target, was)? {
+        Some(true) => {
+            let_go(root)?;
+            prune(target, stop)?;
+            Ok(true)
         }
+        Some(false) => put_back(root).map(|()| false),
+        None => Ok(false),
     }
-    fs::remove_file(&out).map_err(|e| Error::io(&out, "remove", e))?;
-    if same {
-        prune(target, stop)?;
-    }
-    Ok(same)
 }
 
 /// Remove the folders above a removed file that are empty now, up to `stop`, and flush the one that is left.
@@ -470,6 +606,10 @@ pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec
 /// which the file system answers in parallel (measured on APFS: 100,000 files in 80 ms on 4 threads, 160 ms on
 /// one, the same as one bulk read of the folder's attributes).
 pub fn walk_stat(root: &Path, folder: &str) -> Result<(Vec<Found>, Vec<String>)> {
+    steady(root, || walk_stat_now(root, folder))?
+}
+
+fn walk_stat_now(root: &Path, folder: &str) -> Result<(Vec<Found>, Vec<String>)> {
     let w = walk(root, folder)?;
     let mut found: Vec<Found> = w.records.into_iter().map(|(rel, key)| Found { rel, key, stat: None }).collect();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
