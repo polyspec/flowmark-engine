@@ -168,6 +168,7 @@ fn every_operation_through_mcp() {
             "insert",
             "update",
             "delete",
+            "apply",
             "links",
             "referrers",
             "tree",

@@ -6,7 +6,8 @@
 //! A surface first opens one store, a folder relative to its root: `{"operation": "open", "store": ".kanban",
 //! "schema"?: text}`. A store without an `index.md` is created with `schema` as its `index.md`. From then on the
 //! surface's operations act on that store, and each change of its files, by anyone, is told to the surface as
-//! `{"surface": id, "body": {"event": "changed", "paths": [..], "lost": bool}}`. `{"surface", "root", "closed":
+//! `{"surface": id, "body": {"event": "changed", "paths": [..], "entities": [..], "lost": bool}}`: the entities whose
+//! records the files at the paths hold; a path that is a folder, or no entity's, makes it null, which is any. `{"surface", "root", "closed":
 //! true}` ends the surface; its watch ends with the last surface of the store, and the answer is
 //! `{"surface": id, "closed": true}`.
 
@@ -73,7 +74,7 @@ impl Sidecar {
         }
         let dir = std::fs::canonicalize(&dir).map_err(|e| Error::io(&dir, "open", e))?;
         // the schema must read before the surface is bound to the store
-        Store::open(&dir)?;
+        let schema = Store::open(&dir)?.schema;
         let key = surface.to_string();
         if self.surfaces.get(&key) != Some(&dir) {
             self.leave(&key);
@@ -91,7 +92,10 @@ impl Sidecar {
                         return;
                     }
                     for (_, s) in subs.lock().unwrap_or_else(|p| p.into_inner()).iter() {
-                        write(&o, &json!({ "surface": s, "body": { "event": "changed", "paths": rel, "lost": lost } }));
+                        let body = json!({
+                            "event": "changed", "paths": rel, "entities": schema.entities_at(&rel), "lost": lost,
+                        });
+                        write(&o, &json!({ "surface": s, "body": body }));
                     }
                 });
                 let watch = Watch::start_with(&dir, Some(listener))?;

@@ -55,6 +55,11 @@ pub const OPERATIONS: &[Operation] = &[
         &[("entity", "string", true), ("key", "string", true), ("expected", "object", false)],
     ),
     (
+        "apply",
+        "Several writes to one document, all or none. `ops` is a list of {\"operation\": \"insert\" | \"update\" | \"delete\", ..} with that operation's arguments; each sees those before it, and {\"op\": n} stands for the key that the op n (from 0) returned. Returns each one's result; an error names its `op`.",
+        &[("ops", "array", true)],
+    ),
+    (
         "links",
         "The records a record points at, in its Links section's order: field, entity, key, and whether the record exists.",
         &[("entity", "string", true), ("key", "string", true)],
@@ -221,12 +226,18 @@ pub fn schema_json(schema: &Schema) -> Json {
         Json::Object(o)
     };
     json!({
-        "entities": schema.entities.iter().map(|e| json!({
-            "name": e.name,
-            "file": e.file.raw,
-            "key": { "name": e.key_name, "kind": match e.key_kind { KeyKind::User => "key", KeyKind::Time => "timekey", KeyKind::Slug => "slugkey" } },
-            "fields": e.fields.iter().map(field).collect::<Vec<_>>(),
-        })).collect::<Vec<_>>(),
+        "entities": schema.entities.iter().map(|e| {
+            let mut o = json!({
+                "name": e.name,
+                "file": e.file.raw,
+                "key": { "name": e.key_name, "kind": match e.key_kind { KeyKind::User => "key", KeyKind::Time => "timekey", KeyKind::Slug => "slugkey" } },
+                "fields": e.fields.iter().map(field).collect::<Vec<_>>(),
+            });
+            if let Some(i) = &e.file.inside {
+                o["section"] = i.section.clone().into();
+            }
+            o
+        }).collect::<Vec<_>>(),
         "machines": schema.machines.iter().map(|m| json!({
             "entity": m.entity,
             "field": m.field,
@@ -239,6 +250,29 @@ pub fn schema_json(schema: &Schema) -> Json {
 
 /// The default and largest page when `limit` is not given.
 pub const DEFAULT_LIMIT: usize = 100;
+
+/// One write of `apply`, with the keys that the ones before it returned in the places that ask for them.
+fn one(store: &Store, op: &Json, done: &[Json]) -> Result<Json> {
+    fn named(j: &Json, done: &[Json]) -> Result<Json> {
+        Ok(match j {
+            Json::Object(m) if m.len() == 1 && m.contains_key("op") => {
+                let n = m["op"].as_u64().and_then(|n| done.get(n as usize));
+                n.and_then(|r| r.get("key")).cloned().ok_or_else(|| arg_err("op", "earlier_insert"))?
+            }
+            Json::Object(m) => {
+                Json::Object(m.iter().map(|(k, v)| Ok((k.clone(), named(v, done)?))).collect::<Result<_>>()?)
+            }
+            Json::Array(a) => Json::Array(a.iter().map(|v| named(v, done)).collect::<Result<_>>()?),
+            x => x.clone(),
+        })
+    }
+    let mut args = named(op, done)?;
+    let name = match args.as_object_mut().and_then(|m| m.shift_remove("operation")) {
+        Some(Json::String(n)) if matches!(n.as_str(), "insert" | "update" | "delete") => n,
+        _ => return Err(arg_err("operation", "write")),
+    };
+    call(store, &name, &args)
+}
 
 /// Run one operation. `args` is a JSON object.
 pub fn call(store: &Store, op: &str, args: &Json) -> Result<Json> {
@@ -354,6 +388,18 @@ pub fn call(store: &Store, op: &str, args: &Json) -> Result<Json> {
             let expected = read_patch(e, key, obj(args, "expected", false)?)?;
             store.delete(entity, key, &expected)?;
             Ok(json!({ "deleted": key }))
+        }
+        "apply" => {
+            let ops = args.get("ops").and_then(Json::as_array).ok_or_else(|| arg_err("ops", "array"))?;
+            let done = store.apply(|| {
+                let mut done: Vec<Json> = Vec::new();
+                for (i, op) in ops.iter().enumerate() {
+                    let at = |error: Error| Error::At { op: i, error: Box::new(error) };
+                    done.push(one(store, op, &done).map_err(at)?);
+                }
+                Ok(done)
+            })?;
+            Ok(json!({ "results": done }))
         }
         "links" => {
             let (entity, key) = (s(args, "entity")?, &*key_arg(args, "key")?);

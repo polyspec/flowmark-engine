@@ -9,12 +9,13 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+use crate::doc;
 use crate::error::{Error, Referrer, Result};
 use crate::fsio::{self, Lock, STATE_DIR};
 use crate::index::{self, Cache, EntityIndex, Entry};
 use crate::key;
 use crate::record;
-use crate::schema::{Entity, KeyKind, Part, Place, Schema, Type};
+use crate::schema::{Entity, KeyKind, Part, Place, Schema, Type, split_inside};
 use crate::value::{self, Fields, Value};
 
 pub const PLAN: &str = "migrate.json";
@@ -72,6 +73,9 @@ pub struct Store {
     once: bool,
     /// A store for one request has caught up since its last write.
     synced: AtomicBool,
+    /// During `apply`: each file the operations so far have written, with its text, or `None` when they removed it.
+    /// Nothing of it is on the disk, and every read and check of the operations after sees it.
+    staged: Mutex<Option<BTreeMap<String, Option<String>>>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -229,6 +233,7 @@ impl Store {
             held: Mutex::new(None),
             once: false,
             synced: AtomicBool::new(false),
+            staged: Mutex::new(None),
         })
     }
 
@@ -281,6 +286,10 @@ impl Store {
 
     /// Run `f` holding the write lock, after removing what a crashed writer left (§9).
     pub(crate) fn locked<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        // an operation of `apply` runs under the lock it holds
+        if self.is_staged() {
+            return f();
+        }
         self.not_migrating()?;
         let _lock = Lock::acquire(&self.root)?;
         self.not_migrating()?;
@@ -298,11 +307,182 @@ impl Store {
         out
     }
 
+    fn is_staged(&self) -> bool {
+        self.staged.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+    }
+
+    /// Run the writes of `f` as one (§8): each is checked as it comes and sees those before it, and what they change,
+    /// one file, is written once at the end. An error leaves the store as it was.
+    pub fn apply<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        if self.is_staged() {
+            return Err(Error::Argument { name: "apply".into(), rule: "nested" });
+        }
+        self.locked(|| {
+            let stage = |v| std::mem::replace(&mut *self.staged.lock().unwrap_or_else(|p| p.into_inner()), v);
+            stage(Some(BTreeMap::new()));
+            let out = f();
+            let files = stage(None).unwrap_or_default();
+            let out = out?;
+            let mut changes = Vec::new();
+            for (rel, text) in files {
+                if self.file_text(&rel)? != text {
+                    changes.push((rel, text));
+                }
+            }
+            if changes.len() > 1 {
+                return Err(Error::Argument { name: "ops".into(), rule: "one_document" });
+            }
+            for (rel, text) in changes {
+                match text {
+                    Some(t) => fsio::replace(&self.root, &self.root.join(&rel), t.as_bytes())?,
+                    None => self.remove_file(&rel)?,
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// The text of a file of the store as it is now, what `apply` holds back included; `None` when there is none.
+    pub(crate) fn file_text(&self, rel: &str) -> Result<Option<String>> {
+        if let Some(s) = self.staged.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
+            && let Some(t) = s.get(rel)
+        {
+            return Ok(t.clone());
+        }
+        let p = self.root.join(rel);
+        let bytes = match fs::read(&p) {
+            Ok(b) => b,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(Error::io(&p, "read", err)),
+        };
+        String::from_utf8(bytes).map(Some).map_err(|u| Error::Malformed {
+            path: rel.to_string(),
+            line: 1,
+            col: u.utf8_error().valid_up_to() + 1,
+            rule: "utf8",
+        })
+    }
+
+    fn remove_file(&self, rel: &str) -> Result<()> {
+        fsio::remove(&self.root.join(rel), &self.root.join(rel.split('/').next().unwrap_or_default()))
+    }
+
+    /// Hold a file of `apply` back, and bring the indexes of its checks to it.
+    fn stage(&self, rel: &str, text: Option<String>) -> bool {
+        // the locks in the order `with_index_now` takes them
+        let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
+        let mut s = self.staged.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(files) = s.as_mut() else { return false };
+        if let Some(h) = held.as_mut() {
+            for (name, ix) in h.iter_mut() {
+                if let Some(e) = self.schema.entity(name) {
+                    index::overlay(&self.root, e, ix, rel, text.as_deref());
+                }
+            }
+        }
+        files.insert(rel.to_string(), text);
+        true
+    }
+
+    /// Write a file of the store: `None` removes it. With `new`, `false` when it is there already.
+    fn write_file(&self, rel: &str, text: Option<String>, new: bool) -> Result<bool> {
+        if self.is_staged() {
+            if new && self.file_text(rel)?.is_some() {
+                return Ok(false);
+            }
+            return Ok(self.stage(rel, text));
+        }
+        let p = self.root.join(rel);
+        match text {
+            Some(t) if new => fsio::create_new(&self.root, &p, t.as_bytes()),
+            Some(t) => fsio::replace(&self.root, &p, t.as_bytes()).map(|()| true),
+            None => self.remove_file(rel).map(|()| true),
+        }
+    }
+
+    /// Write the record of `e` at `rel` (§4.4): its file, its file's own text when the file holds records of others,
+    /// or its place in the document it is kept in. `None` removes it. With `new`, `false` when its key is taken.
+    fn write_record(&self, e: &Entity, rel: &str, text: Option<&str>, new: bool) -> Result<bool> {
+        let titles = e.titles();
+        if titles.is_empty() {
+            return self.write_file(rel, text.map(str::to_string), new);
+        }
+        let (file, key) = split_inside(rel);
+        let had = self.file_text(file)?;
+        let mut d = doc::split(titles, had.as_deref().unwrap_or(""));
+        match (e.file.section_at(), key) {
+            (Some(at), Some(key)) => {
+                if new && d.row(at, key).is_some() {
+                    return Ok(false);
+                }
+                match text {
+                    Some(t) => d.put(at, key, t),
+                    None => d.take(at, key),
+                }
+                if let Some(own) = self.beside_own(e, file, &d.own) {
+                    // a document beside an owner goes with its last record, unless a person wrote in it
+                    if d.is_bare() && doc::split(titles, &own).own == own {
+                        return self.write_file(file, None, false);
+                    }
+                    d.own = own;
+                }
+            }
+            _ => match text {
+                Some(_) if new && had.is_some() => return Ok(false),
+                Some(t) => d.own = t.to_string(),
+                None if d.is_bare() => return self.write_file(file, None, false),
+                // its records point at it, so it is not deleted while it holds one; this is one that does not read
+                None => {
+                    let key = file.rsplit('/').next().unwrap_or(file).trim_end_matches(".md").to_string();
+                    return Err(Error::Referenced { key, by: Vec::new() });
+                }
+            },
+        }
+        let next = doc::join(titles, &d);
+        // what is written must read back as what was meant: text a person left open may take in what follows it
+        // (blank lines between the parts may go)
+        if doc::split(titles, &next).sections != d.sections {
+            return Err(Error::Malformed { path: file.to_string(), line: 1, col: 1, rule: "document" });
+        }
+        self.write_file(file, Some(next), had.is_none())
+    }
+
+    /// The own text of the document beside an owner: the link to the owner, which the engine writes, when there is
+    /// nothing else. `None` for an owner's own document and for one a person wrote in.
+    pub(crate) fn beside_own(&self, e: &Entity, file: &str, own: &str) -> Option<String> {
+        e.file.inside.as_ref()?.beside.as_ref()?;
+        let line = own.trim();
+        let link = line.starts_with('[') && line.ends_with(')') && line.contains("](") && !line.contains('\n');
+        if !line.is_empty() && !link {
+            return None;
+        }
+        let owner = e.file.owner_of_doc(file)?;
+        let at = e.file.under.as_ref()?.path_of(&owner)?;
+        Some(format!("[{owner}]({})\n", record::link_from(file, &format!("/{at}"))))
+    }
+
+    /// The text of the record of `e` whose path is `rel`, from its file or its document.
+    pub(crate) fn record_text(&self, e: &Entity, rel: &str) -> Result<Option<String>> {
+        let (file, key) = split_inside(rel);
+        let Some(text) = self.file_text(file)? else { return Ok(None) };
+        if e.titles().is_empty() {
+            return Ok(Some(text));
+        }
+        let d = doc::split(e.titles(), &text);
+        Ok(match (e.file.section_at(), key) {
+            (Some(at), Some(k)) => d.row(at, k).map(str::to_string),
+            _ => Some(d.own),
+        })
+    }
+
     /// Bring a watched store's cache up to now (`Cache::sync`), so that a read sees every change made before it,
     /// by hand too: an agent that edits a file and then lists sees its edit. A store for one request
     /// (`open_request`) does it once, and again after each of its writes. Nothing for a store without a watch,
     /// whose reads stat the files.
     pub(crate) fn caught_up(&self) -> Result<()> {
+        if self.is_staged() {
+            return Ok(());
+        }
         match self.cache.as_deref() {
             Some(c) if !(self.once && self.synced.load(AtomicOrdering::SeqCst)) => {
                 c.sync(&self.root)?;
@@ -385,10 +565,10 @@ impl Store {
                 })
             {
                 for (old, new, by) in &tk.renamed {
-                    let (Some(from), Some(to)) = (x.file.owner_dir(old), x.file.owner_dir(new)) else { continue };
+                    let (Some(from), Some(to)) = (x.file.owner_place(old), x.file.owner_place(new)) else { continue };
                     let (pf, pt) = (self.root.join(&from), self.root.join(&to));
-                    // a folder already at the new place is not merged into: its records stay, and are reported
-                    if !pf.is_dir() || pt.exists() {
+                    // something already at the new place is not merged into: the records stay, and are reported
+                    if !pf.exists() || pt.exists() {
                         continue;
                     }
                     if dry {
@@ -398,6 +578,16 @@ impl Store {
                         fs::create_dir_all(up).map_err(|err| Error::io(up, "create_dir", err))?;
                     }
                     fs::rename(&pf, &pt).map_err(|err| Error::io(&pf, "rename", err))?;
+                    // the document beside an owner says whose it is
+                    if x.is_inside()
+                        && let Some(text) = self.file_text(&to)?
+                    {
+                        let mut d = doc::split(x.titles(), &text);
+                        if let Some(own) = self.beside_own(x, &to, &d.own).filter(|o| *o != d.own) {
+                            d.own = own;
+                            self.write_file(&to, Some(doc::join(x.titles(), &d)), false)?;
+                        }
+                    }
                     out.push(Relink {
                         entity: x.name.clone(),
                         key: to.clone(),
@@ -452,15 +642,16 @@ impl Store {
                             _ => continue,
                         }
                         let standard = self.emit(x, &rel, &fields)?;
-                        let text2 = with_links(&text, &standard).unwrap_or(standard);
+                        let text2 = if x.is_inside() {
+                            record::with_list(&text, &standard)
+                        } else {
+                            with_links(&text, &standard).unwrap_or(standard)
+                        };
                         if text2 != text {
                             if dry {
                                 return Ok((true, out));
                             }
-                            if dry {
-                                return Ok((true, out));
-                            }
-                            fsio::replace(&self.root, &self.root.join(&rel), text2.as_bytes())?;
+                            self.write_record(x, &rel, Some(&text2), false)?;
                             for (from, to, by) in moved {
                                 out.push(Relink {
                                     entity: x.name.clone(),
@@ -491,9 +682,18 @@ impl Store {
                     continue;
                 };
                 let Ok(fields) = record::parse_at(x, &rel, &text) else { continue };
-                let Some(text2) = with_links(&text, &self.emit(x, &rel, &fields)?) else { continue };
+                let standard = self.emit(x, &rel, &fields)?;
+                let text2 = if x.is_inside() {
+                    record::with_list(&text, &standard)
+                } else {
+                    let Some(t) = with_links(&text, &standard) else { continue };
+                    t
+                };
                 if text2 != text {
-                    fsio::replace(&self.root, &self.root.join(&rel), text2.as_bytes())?;
+                    if dry {
+                        return Ok((true, out));
+                    }
+                    self.write_record(x, &rel, Some(&text2), false)?;
                 }
             }
         }
@@ -596,7 +796,11 @@ impl Store {
              removes it when nothing is left.\n\n| file | problem | detail | fix |\n|---|---|---|---|\n",
         );
         for (path, what, detail, fix) in rows {
-            let link = if path.contains([' ', '(', ')']) { format!("<{path}>") } else { path.clone() };
+            let to = match split_inside(&path) {
+                (doc, Some(k)) => format!("{doc}#{}", record::anchor(k)),
+                _ => path.clone(),
+            };
+            let link = if to.contains([' ', '(', ')']) { format!("<{to}>") } else { to };
             text.push_str(&format!("| [{path}]({link}) | {what} | {detail} | {fix} |\n"));
         }
         if fs::read_to_string(&p).ok().as_deref() == Some(text.as_str()) {
@@ -626,18 +830,23 @@ impl Store {
     /// the racy rule). Either way the check never depends on when a notification arrives.
     fn with_index_now<T>(&self, e: &Entity, f: impl FnOnce(&EntityIndex) -> T) -> Result<T> {
         match self.cache.as_deref() {
-            Some(c) => c.with(&self.root, e, f),
-            None => {
+            Some(c) if !self.is_staged() => c.with(&self.root, e, f),
+            cache => {
                 let mut held = self.held.lock().unwrap_or_else(|p| p.into_inner());
                 match held.as_mut() {
                     // a write reads the index once, for all its checks
                     Some(h) => {
                         if !h.contains_key(&e.name) {
-                            h.insert(e.name.clone(), index::current(&self.root, e, None)?);
+                            let mut ix = index::current(&self.root, e, cache)?;
+                            let staged = self.staged.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                            for (rel, text) in staged.into_iter().flatten() {
+                                index::overlay(&self.root, e, &mut ix, &rel, text.as_deref());
+                            }
+                            h.insert(e.name.clone(), ix);
                         }
                         Ok(f(&h[&e.name]))
                     }
-                    None => Ok(f(&index::current(&self.root, e, None)?)),
+                    None => Ok(f(&index::current(&self.root, e, cache)?)),
                 }
             }
         }
@@ -666,11 +875,11 @@ impl Store {
             Err(Error::NotFound { .. }) => return Ok(None),
             r => r?,
         };
-        let text = match fs::read(&p) {
-            Ok(b) => b,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(Error::io(&p, "read", err)),
-        };
+        let Some(text) = self.record_text(e, &rel)? else { return Ok(None) };
+        // a record in a document is the one of exactly that key, and `apply` holds its files by their exact names
+        if e.is_inside() || self.is_staged_file(&rel) {
+            return Ok(Some((rel, text)));
+        }
         // a watched store knows the exact names from its cache; otherwise, or for a name the cache has not seen
         // yet, the folder is read
         let known = match self.cache.as_deref() {
@@ -685,16 +894,11 @@ impl Store {
                 .map_err(|err| Error::io(dir, "read_dir", err))?
                 .filter_map(|x| x.ok())
                 .any(|x| x.file_name().to_str().is_some_and(|n| key::nfc(n) == name));
-        if !exact {
-            return Ok(None);
-        }
-        let text = String::from_utf8(text).map_err(|u| Error::Malformed {
-            path: rel.clone(),
-            line: 1,
-            col: u.utf8_error().valid_up_to() + 1,
-            rule: "utf8",
-        })?;
-        Ok(Some((rel, text)))
+        Ok(exact.then_some((rel, text)))
+    }
+
+    fn is_staged_file(&self, rel: &str) -> bool {
+        self.staged.lock().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|s| s.contains_key(rel))
     }
 
     fn read_fields(&self, e: &Entity, key: &str) -> Result<Fields> {
@@ -755,7 +959,10 @@ impl Store {
         let path = e.path_for(key, f).ok_or_else(|| invalid(key, "", "key_template"))?;
         let text = self.emit(e, &path, f)?;
         match record::parse_at(e, &path, &text) {
-            Ok(back) if back == *f => Ok(text),
+            Ok(back) if back == *f => match self.swallows(e, key, f, &text) {
+                Some(field) => Err(invalid(key, &field, "not_representable")),
+                None => Ok(text),
+            },
             back => {
                 // the field that does not come back as it went in
                 let back = back.unwrap_or_default();
@@ -766,14 +973,28 @@ impl Store {
         }
     }
 
-    /// Refuse a value of a `UK` field or a unique reference (`o|`) that another record holds.
+    /// The field whose text would not stay this record's among the others of its file (§6.1): a heading that starts
+    /// another, or a code block left open. `None` when the text stands.
+    pub(crate) fn swallows(&self, e: &Entity, key: &str, f: &Fields, text: &str) -> Option<String> {
+        let stands = |t: &str| match &e.file.inside {
+            Some(_) => doc::row_stands(e.key_kind, t),
+            None => e.holds.is_empty() || doc::own_stands(&e.holds, t),
+        };
+        if stands(text) {
+            return None;
+        }
+        let alone = |t: &str| if e.is_inside() { format!("### {key}\n\n{t}\n") } else { format!("{t}\n") };
+        let of = e.fields.iter().find(|x| matches!(f.get(&x.name), Some(Value::Str(t)) if !stands(&alone(t))));
+        Some(of.map_or(String::new(), |x| x.name.clone()))
+    }
+
     /// Whether a record whose key equals `key` but for ASCII case exists where the template would put it. Only the
     /// folders on that path are read: a key's case variants differ from it in the path only by case, since the path
     /// is the key's slices, its bucket (letters, then digits) and literal text (§4.4).
     fn key_taken(&self, e: &Entity, key: &str) -> Result<bool> {
         // a watched store looks the folded key up: the index holds the key of every record file in the entity's
         // folder, so this finds what the folders on the path would, and a case variant held elsewhere besides
-        if self.cache.is_some() || e.file.owner().is_some() {
+        if self.cache.is_some() || e.file.owner().is_some() || self.is_staged() {
             let folded = key::fold(key);
             return self.with_index_now(e, |ix| ix.lookup.folded.contains_key(&folded));
         }
@@ -804,6 +1025,7 @@ impl Store {
         Ok(false)
     }
 
+    /// Refuse a value of a `UK` field or a unique reference (`o|`) that another record holds.
     fn check_unique(&self, e: &Entity, key: &str, f: &Fields, only: Option<&[String]>) -> Result<()> {
         let uniq: Vec<(&str, String)> = e
             .fields
@@ -906,9 +1128,7 @@ impl Store {
                         return Err(invalid(k, &e.key_name, "unique"));
                     }
                     let text = self.render(e, k, &fields)?;
-                    let p =
-                        self.root.join(e.path_for(k, &fields).ok_or_else(|| invalid(k, &e.key_name, "key_template"))?);
-                    if !fsio::create_new(&self.root, &p, text.as_bytes())? {
+                    if !self.write_record(e, &self.new_path(e, k, &fields)?, Some(&text), true)? {
                         return Err(invalid(k, &e.key_name, "unique"));
                     }
                     Ok(k.to_string())
@@ -928,10 +1148,7 @@ impl Store {
                             continue;
                         }
                         let text = self.render(e, &k, &fields)?;
-                        let p = self
-                            .root
-                            .join(e.path_for(&k, &fields).ok_or_else(|| invalid(&k, &e.key_name, "key_template"))?);
-                        if fsio::create_new(&self.root, &p, text.as_bytes())? {
+                        if self.write_record(e, &self.new_path(e, &k, &fields)?, Some(&text), true)? {
                             break Ok(k);
                         }
                     }
@@ -943,11 +1160,8 @@ impl Store {
                         let k = key::new_timekey(SystemTime::now(), after.as_deref())
                             .map_err(|err| Error::io(&self.root, "random", std::io::Error::other(err.to_string())))?;
                         let text = self.render(e, &k, &fields)?;
-                        let p = self
-                            .root
-                            .join(e.path_for(&k, &fields).ok_or_else(|| invalid(&k, &e.key_name, "key_template"))?);
                         // a taken key is drawn again, after it (§5)
-                        if fsio::create_new(&self.root, &p, text.as_bytes())? {
+                        if self.write_record(e, &self.new_path(e, &k, &fields)?, Some(&text), true)? {
                             break Ok(k);
                         }
                         after = Some(k);
@@ -955,6 +1169,22 @@ impl Store {
                 }
             }
         })
+    }
+
+    /// Where a new record goes. One kept inside its owner's own document goes where that file is now, which a person
+    /// may have moved.
+    fn new_path(&self, e: &Entity, key: &str, fields: &Fields) -> Result<String> {
+        let rel = e.path_for(key, fields).ok_or_else(|| invalid(key, &e.key_name, "key_template"))?;
+        let Some(i) = &e.file.inside else { return Ok(rel) };
+        let (file, _) = split_inside(&rel);
+        if i.beside.is_none()
+            && let Some(o) = e.file.owner()
+            && let (Some(Type::Ref(t)), Some(Value::Str(k))) = (e.field(o).map(|f| &f.ty), fields.get(o))
+        {
+            let at = self.with_index_now(self.entity(t)?, |ix| ix.entries.get(k).map(|x| x.path.clone()))?;
+            return Ok(format!("{}#{key}", at.as_deref().unwrap_or(file)));
+        }
+        Ok(format!("{}#{key}", fsio::on_disk(&self.root, file)))
     }
 
     /// Change the fields of `patch` (a `None` value removes the field's value), if the stored fields of `expected`
@@ -1018,8 +1248,8 @@ impl Store {
             let changed: Vec<String> = patch.keys().cloned().collect();
             self.check_unique(e, key, &new, Some(&changed))?;
             self.check_refs(e, key, &new, Some(&cur))?;
-            let (_, p) = self.path_of(e, key)?;
-            fsio::replace(&self.root, &p, text.as_bytes())?;
+            let (rel, _) = self.path_of(e, key)?;
+            self.write_record(e, &rel, Some(&text), false)?;
             Ok(Outcome::Changed)
         })
     }
@@ -1101,7 +1331,7 @@ impl Store {
     pub fn delete(&self, entity: &str, key: &str, expected: &Patch) -> Result<()> {
         let e = self.entity(entity)?;
         self.locked(|| {
-            let (_, p) = self.path_of(e, key)?;
+            let (rel, _) = self.path_of(e, key)?;
             if self.read_text(e, key)?.is_none() {
                 return Err(Error::NotFound { entity: e.name.clone(), key: key.to_string() });
             }
@@ -1122,7 +1352,7 @@ impl Store {
             if !by.is_empty() {
                 return Err(Error::Referenced { key: key.to_string(), by });
             }
-            fsio::remove(&p, &self.root.join(e.file.folder()))
+            self.write_record(e, &rel, None, false).map(|_| ())
         })
     }
 
@@ -1153,7 +1383,7 @@ impl Store {
     /// The greatest timekey of an entity: from the end of its folders when its template is in key order, else from
     /// its index. A file whose name is not a timekey is passed over.
     fn last_timekey(&self, e: &Entity) -> Result<Option<String>> {
-        if Self::key_ordered(e) {
+        if Self::key_ordered(e) && !self.is_staged() {
             let mut skip = 0;
             let mut out = Vec::new();
             Self::visit(&self.root.join(e.file.folder()), &mut skip, 1, true, &key::is_timekey, &mut out)?;

@@ -222,11 +222,63 @@ pub struct Template {
     /// For a record placed under its owner (`{owner}/…`, §4.4): the owner's template. The record's folder is the
     /// owner's file path without `.md`, so the owner and what it holds sit side by side.
     pub under: Option<Box<Template>>,
+    /// For a record kept inside a document (`%% in`, §4.4): where in it.
+    pub inside: Option<Inside>,
+}
+
+/// The place of a record kept inside a document: the owner's own (`%% in {owner} section T`), or one beside it, one
+/// for each owner (`%% in local/{owner}.md section T`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inside {
+    pub section: String,
+    /// The template of the document beside the owner's; its key is the owner's. `None` for the owner's own.
+    pub beside: Option<Box<Template>>,
+    /// Every section of records the document holds, in declaration order, each with the kind of its keys.
+    pub titles: Vec<(String, KeyKind)>,
+    /// The other templates of the document's folder, when the document is the owner's own.
+    before: Vec<Template>,
+    after: Vec<Template>,
+}
+
+/// The path of a record inside a document: the document's path, `#`, and the record's key. No key and no template
+/// holds a `#`.
+pub fn split_inside(path: &str) -> (&str, Option<&str>) {
+    match path.split_once('#') {
+        Some((doc, key)) => (doc, Some(key)),
+        None => (path, None),
+    }
 }
 
 impl Template {
+    /// The template of the document that holds this entity's records, for an entity kept inside one.
+    fn document(&self) -> Option<&Template> {
+        let i = self.inside.as_ref()?;
+        i.beside.as_deref().or(self.under.as_deref())
+    }
+
+    /// The path of the document that holds the records of the owner `owner`.
+    pub fn doc_path(&self, owner: &str) -> Option<String> {
+        self.document()?.path_of(owner)
+    }
+
+    /// The owner whose records the file at `rel` holds, when it is such a document. A document out of its place is
+    /// still its owner's: its name is the owner's key, as it is for the owner's own record.
+    pub fn owner_of_doc(&self, rel: &str) -> Option<String> {
+        let (i, d) = (self.inside.as_ref()?, self.document()?);
+        if rel.split('/').next()? != d.folder() {
+            return None;
+        }
+        let ours = d.match_path(rel).is_some()
+            || (i.before.is_empty() && !i.after.iter().any(|t| t.match_path(rel).is_some()));
+        let key = crate::key::nfc(rel.rsplit('/').next()?.strip_suffix(".md")?).into_owned();
+        ours.then_some(key)
+    }
+
     /// The collection folder: the first segment of the template (of the owner's, for a record under its owner).
     pub fn folder(&self) -> &str {
+        if let Some(d) = self.document() {
+            return d.folder();
+        }
         match &self.under {
             Some(u) => u.folder(),
             None => self.raw.split('/').next().unwrap_or(""),
@@ -245,6 +297,20 @@ impl Template {
         }
     }
 
+    /// The template with its key's token named `key`, whatever the schema calls it: one template however two entities
+    /// name their reference to its owner.
+    fn expanded_by_key(&self) -> String {
+        self.parts
+            .iter()
+            .map(|p| match p {
+                Part::Lit(s) => s.clone(),
+                Part::Key | Part::Owner(_) => "{key}".into(),
+                Part::Bucket => "{key:bucket}".into(),
+                Part::Slice(a, b) => format!("{{key:{a}..{b}}}"),
+            })
+            .collect()
+    }
+
     /// The path of the record with this key, relative to the store root (§4.4). `None` when a slice reaches past
     /// the end of the key, or the template places a record under its owner (`path_with`).
     pub fn path_of(&self, key: &str) -> Option<String> {
@@ -254,6 +320,9 @@ impl Template {
     /// The path of the record with this key and, for a record under its owner, the owner's key. `None` when a
     /// slice reaches past the end of the key or the owner is missing.
     pub fn path_with(&self, key: &str, owner: Option<&str>) -> Option<String> {
+        if self.inside.is_some() {
+            return Some(format!("{}#{key}", self.doc_path(owner?)?));
+        }
         let mut out = String::new();
         for p in &self.parts {
             match p {
@@ -274,6 +343,10 @@ impl Template {
 
     /// The key and the owner's key of the record file at `rel`, when `rel` is a path this template makes.
     pub fn match_path(&self, rel: &str) -> Option<(String, Option<String>)> {
+        if self.inside.is_some() {
+            let (doc, key) = split_inside(rel);
+            return Some((crate::key::nfc(key?).into_owned(), Some(self.owner_of_doc(doc)?)));
+        }
         // a path is compared in NFC: a name in NFD is the same name (§5)
         let rel = &*crate::key::nfc(rel);
         let key = rel.rsplit('/').next()?.strip_suffix(".md")?;
@@ -295,8 +368,26 @@ impl Template {
 
     /// The folder that holds every record of the owner `owner`: the owner's file path without `.md`.
     pub fn owner_dir(&self, owner: &str) -> Option<String> {
+        if self.inside.is_some() {
+            return None;
+        }
         let p = self.under.as_ref()?.path_of(owner)?;
         Some(p.strip_suffix(".md")?.to_string())
+    }
+
+    /// Which section of its document holds this entity's records.
+    pub fn section_at(&self) -> Option<usize> {
+        let i = self.inside.as_ref()?;
+        i.titles.iter().position(|(t, _)| *t == i.section)
+    }
+
+    /// What moves with the owner when the owner is renamed: the folder of the records under it, or the document
+    /// beside it. `None` for records inside the owner's own file, which go with it.
+    pub fn owner_place(&self, owner: &str) -> Option<String> {
+        match &self.inside {
+            Some(i) => i.beside.as_ref()?.path_of(owner),
+            None => self.owner_dir(owner),
+        }
     }
 
     /// Whether some path could be made by both templates: the same number of segments, and no segment whose
@@ -334,9 +425,25 @@ pub struct Entity {
     pub before: Vec<Template>,
     /// The templates of the entities declared after this one in the same folder.
     pub after: Vec<Template>,
+    /// The sections of records of other entities that this entity's file holds (`%% in`), in declaration order.
+    pub holds: Vec<(String, KeyKind)>,
 }
 
 impl Entity {
+    /// Whether this entity's records are kept inside a document.
+    pub fn is_inside(&self) -> bool {
+        self.file.inside.is_some()
+    }
+
+    /// The sections of records in the files this entity's records are in: its own when it holds some, else those of
+    /// the document it is kept in. Empty for an entity whose file is its record alone.
+    pub fn titles(&self) -> &[(String, KeyKind)] {
+        match &self.file.inside {
+            Some(i) => &i.titles,
+            None => &self.holds,
+        }
+    }
+
     /// Whether the record file at `rel`, under this entity's folder, is this entity's: it is at this entity's
     /// template path, or at no path of another entity of the folder and this entity is the folder's first (a file
     /// out of every template's place is reported as misplaced by one entity).
@@ -422,6 +529,31 @@ pub struct Schema {
 impl Schema {
     pub fn entity(&self, name: &str) -> Option<&Entity> {
         self.entities.iter().find(|e| e.name == name)
+    }
+
+    /// The entities whose records the files at `paths` hold, in declaration order; `None` when one of them is no
+    /// record file, so that any may have changed.
+    pub fn entities_at(&self, paths: &[String]) -> Option<Vec<&str>> {
+        let mut out = vec![false; self.entities.len()];
+        for p in paths {
+            if !p.ends_with(".md") || !p.contains('/') || p.ends_with("/index.md") {
+                return None;
+            }
+            let mut any = false;
+            for (i, e) in self.entities.iter().enumerate() {
+                let here = if e.is_inside() {
+                    e.file.owner_of_doc(p).is_some()
+                } else {
+                    p.split('/').next() == Some(e.file.folder()) && e.claims(p)
+                };
+                out[i] |= here;
+                any |= here;
+            }
+            if !any {
+                return None;
+            }
+        }
+        Some(self.entities.iter().zip(out).filter(|(_, x)| *x).map(|(e, _)| e.name.as_str()).collect())
     }
 
     pub fn machine(&self, entity: &str, field: &str) -> Option<&Machine> {
@@ -593,15 +725,19 @@ fn parse_er(text: &str, first_line: usize) -> Result<Vec<Entity>, SchemaError> {
                 line: *eline,
                 before: Vec::new(),
                 after: Vec::new(),
+                holds: Vec::new(),
             });
             cur = None;
             continue;
         }
         if let Some(rest) = s.strip_prefix("%%") {
             let t = rest.trim_start();
-            match t.strip_prefix("file ") {
-                Some(tpl) if file.is_none() && !tpl.contains(char::is_whitespace) => {
+            match (t.strip_prefix("file "), t.strip_prefix("in ")) {
+                (Some(tpl), _) if file.is_none() && !tpl.contains(char::is_whitespace) => {
                     *file = Some(parse_template(tpl, n, col)?);
+                }
+                (_, Some(rest)) if file.is_none() => {
+                    *file = Some(parse_inside(rest.trim_start(), n, col)?);
                 }
                 _ => return err(n, col, Rule::FileLine, s),
             }
@@ -793,6 +929,42 @@ fn parse_er(text: &str, first_line: usize) -> Result<Vec<Entity>, SchemaError> {
             _ => return err(e.line, 1, Rule::Owner, o.as_str()),
         }
     }
+    place_inside(&mut entities)?;
+    // entities may share a folder (records placed under their owner's) when no path is both theirs
+    for (i, e) in entities.iter().enumerate() {
+        if e.is_inside() {
+            continue;
+        }
+        if entities[..i]
+            .iter()
+            .filter(|o| !o.is_inside())
+            .any(|o| o.file.folder() == e.file.folder() && o.file.overlaps(&e.file))
+        {
+            return err(e.line, 1, Rule::FolderShared, e.file.folder());
+        }
+    }
+    // a record inside a document has no path of its own in the folder
+    let all: Vec<(String, Template)> = entities
+        .iter()
+        .map(|e| (if e.is_inside() { String::new() } else { e.file.folder().to_string() }, e.file.clone()))
+        .collect();
+    for (i, e) in entities.iter_mut().enumerate().filter(|(_, e)| !e.is_inside()) {
+        let folder = e.file.folder().to_string();
+        e.before = all[..i].iter().filter(|(f, _)| *f == folder).map(|(_, t)| t.clone()).collect();
+        e.after = all[i + 1..].iter().filter(|(f, _)| *f == folder).map(|(_, t)| t.clone()).collect();
+    }
+    // what else is in the folder of an owner's own document says which of its files are the owner's
+    let own: HashMap<String, (Vec<Template>, Vec<Template>)> =
+        entities.iter().map(|e| (e.name.clone(), (e.before.clone(), e.after.clone()))).collect();
+    for e in &mut entities {
+        let target = owner_entity(e);
+        if let Some(i) = e.file.inside.as_mut().filter(|i| i.beside.is_none())
+            && let Some((b, a)) = target.and_then(|t| own.get(&t))
+        {
+            (i.before, i.after) = (b.clone(), a.clone());
+        }
+    }
+    // last, so that a field has its target's template whole
     let files: HashMap<String, Template> = entities.iter().map(|e| (e.name.clone(), e.file.clone())).collect();
     for e in &mut entities {
         for f in &mut e.fields {
@@ -801,19 +973,63 @@ fn parse_er(text: &str, first_line: usize) -> Result<Vec<Entity>, SchemaError> {
             }
         }
     }
-    // entities may share a folder (records placed under their owner's) when no path is both theirs
-    for (i, e) in entities.iter().enumerate() {
-        if entities[..i].iter().any(|o| o.file.folder() == e.file.folder() && o.file.overlaps(&e.file)) {
-            return err(e.line, 1, Rule::FolderShared, e.file.folder());
+    Ok(entities)
+}
+
+/// The entity an entity's owner reference names.
+fn owner_entity(e: &Entity) -> Option<String> {
+    match &e.field(e.file.owner()?)?.ty {
+        Type::Ref(t) => Some(t.clone()),
+        _ => None,
+    }
+}
+
+/// Settle the entities kept inside a document (§4.4): the sections of each document, in declaration order, each title
+/// once in it, and the folder of the documents beside an owner, which holds nothing else.
+fn place_inside(entities: &mut [Entity]) -> Result<(), SchemaError> {
+    // a document: its owner's entity, and its template when it is not the owner's own
+    let doc = |e: &Entity| {
+        let i = e.file.inside.as_ref()?;
+        Some((owner_entity(e)?, i.beside.as_ref().map(|b| b.expanded_by_key())))
+    };
+    type Held = Vec<(String, KeyKind)>;
+    let mut held: Vec<((String, Option<String>), Held)> = Vec::new();
+    for e in entities.iter() {
+        let (Some(d), Some(i)) = (doc(e), &e.file.inside) else { continue };
+        if i.section == crate::record::LINKS {
+            return err(e.line, 1, Rule::SectionReserved, i.section.as_str());
+        }
+        let own = entities.iter().find(|x| x.name == d.0 && d.1.is_none());
+        if own.is_some_and(|o| o.fields.iter().any(|f| f.place == Place::Section(i.section.clone()))) {
+            return err(e.line, 1, Rule::SectionTwice, i.section.as_str());
+        }
+        if let Some(b) = &i.beside {
+            let taken = entities.iter().any(|o| match &o.file.inside {
+                None => o.file.under.is_none() && o.file.folder() == b.folder(),
+                Some(x) => x.beside.as_ref().is_some_and(|y| y.folder() == b.folder()) && doc(o) != Some(d.clone()),
+            });
+            if taken {
+                return err(e.line, 1, Rule::FolderShared, b.folder());
+            }
+        }
+        let row = (i.section.clone(), e.key_kind);
+        match held.iter_mut().find(|(k, _)| *k == d) {
+            Some((_, titles)) if titles.iter().any(|(t, _)| *t == i.section) => {
+                return err(e.line, 1, Rule::SectionTwice, i.section.as_str());
+            }
+            Some((_, titles)) => titles.push(row),
+            None => held.push((d, vec![row])),
         }
     }
-    let all: Vec<(String, Template)> = entities.iter().map(|e| (e.file.folder().to_string(), e.file.clone())).collect();
-    for (i, e) in entities.iter_mut().enumerate() {
-        let folder = e.file.folder().to_string();
-        e.before = all[..i].iter().filter(|(f, _)| *f == folder).map(|(_, t)| t.clone()).collect();
-        e.after = all[i + 1..].iter().filter(|(f, _)| *f == folder).map(|(_, t)| t.clone()).collect();
+    for e in entities.iter_mut() {
+        let of = doc(e).unwrap_or((e.name.clone(), None));
+        let titles = held.iter().find(|(k, _)| *k == of).map(|(_, t)| t.clone()).unwrap_or_default();
+        match &mut e.file.inside {
+            Some(i) => i.titles = titles,
+            None => e.holds = titles,
+        }
     }
-    Ok(entities)
+    Ok(())
 }
 
 const ATTR_CLAUSES: &[&str] =
@@ -928,10 +1144,43 @@ fn parse_template(raw: &str, n: usize, col: usize) -> Result<Template, SchemaErr
             }
         }
     }
-    Ok(Template { raw: raw.to_string(), parts, under: None })
+    Ok(Template { raw: raw.to_string(), parts, under: None, inside: None })
+}
+
+/// `{owner} section <title>` or `<folder>/…{owner}.md section <title>` (§4.4).
+fn parse_inside(raw: &str, n: usize, col: usize) -> Result<Template, SchemaError> {
+    let bad = || err(n, col, Rule::FileLine, raw);
+    let Some((place, title)) = raw.split_once(" section ") else { return bad() };
+    if title.is_empty() || title.trim() != title || place.contains(char::is_whitespace) {
+        return bad();
+    }
+    let t = parse_template(place, n, col)?;
+    let Some(owner) = t.owner().map(str::to_string) else { return err(n, col, Rule::Template, raw) };
+    let beside = if t.parts.len() == 1 {
+        None
+    } else {
+        let mut d = t;
+        check_template(&mut d, &owner, n)?;
+        Some(Box::new(d))
+    };
+    Ok(Template {
+        raw: place.to_string(),
+        parts: vec![Part::Owner(owner), Part::Key],
+        under: None,
+        inside: Some(Inside {
+            section: title.to_string(),
+            beside,
+            titles: Vec::new(),
+            before: Vec::new(),
+            after: Vec::new(),
+        }),
+    })
 }
 
 fn check_template(t: &mut Template, key: &str, line: usize) -> Result<(), SchemaError> {
+    if t.inside.is_some() {
+        return Ok(()); // its document's template was checked where it was read
+    }
     for p in &mut t.parts {
         if matches!(p, Part::Owner(f) if f == key) {
             *p = Part::Key;

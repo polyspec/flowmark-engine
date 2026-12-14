@@ -2,7 +2,7 @@
 //! `emit(parse(s)) == s` for every file in the standard form (K5); a file in another form whose meaning is clear is
 //! read, and `check` reports that its form is not the standard one.
 
-use crate::schema::{Entity, Field, Place, Type};
+use crate::schema::{Entity, Field, Place, Type, split_inside};
 use crate::value::{self, Fields, Value};
 
 /// The title of the section that holds a record's references, one link a line (§11).
@@ -32,6 +32,28 @@ fn fence(line: &str) -> Option<(u8, usize)> {
     }
     let n = t.bytes().take_while(|&x| x == c).count();
     (n >= 3).then_some((c, n))
+}
+
+/// Follows the fenced code blocks of a text, line by line.
+#[derive(Debug, Default)]
+pub struct Fences(Option<(u8, usize)>);
+
+impl Fences {
+    /// Take the next line: whether it is outside every code block (the lines of the fences are not).
+    pub fn outside(&mut self, l: &str) -> bool {
+        match (self.0, fence(l)) {
+            (None, Some(f)) => {
+                self.0 = Some(f);
+                false
+            }
+            (Some((c, len)), Some((c2, len2))) if c == c2 && len2 >= len && l.trim().bytes().all(|x| x == c) => {
+                self.0 = None;
+                false
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
 }
 
 /// The text of `lines` without the blank lines at either end; `None` when nothing is left.
@@ -189,7 +211,7 @@ pub fn emit(e: &Entity, path: &str, fields: &Fields) -> String {
 
 /// `parse` of the record file at `rel`: with the owner's key, which is the path's (§4.4).
 pub fn parse_at(e: &Entity, rel: &str, text: &str) -> Result<Fields, Malformed> {
-    let mut f = parse(e, text)?;
+    let mut f = if e.is_inside() { parse_inside(e, text)? } else { parse(e, text)? };
     if let Some(name) = e.file.owner()
         && let Some((_, Some(owner))) = e.file.match_path(rel)
     {
@@ -201,6 +223,9 @@ pub fn parse_at(e: &Entity, rel: &str, text: &str) -> Result<Fields, Malformed> 
 /// `emit`, with `target` giving the path of a reference's target record (which, for a record placed under its
 /// owner, the template alone cannot). The owner's reference is the path's and is not written (§4.4).
 pub fn emit_with(e: &Entity, path: &str, fields: &Fields, target: &dyn Fn(&Field, &str) -> Option<String>) -> String {
+    if e.is_inside() {
+        return emit_inside(e, path, fields, target);
+    }
     let mut blocks = Vec::new();
     let front: Vec<String> = e
         .fields
@@ -259,6 +284,150 @@ pub fn emit_with(e: &Entity, path: &str, fields: &Fields, target: &dyn Fn(&Field
     if blocks.is_empty() { String::new() } else { blocks.join("\n\n") + "\n" }
 }
 
+/// Read a record kept inside a document (§6.1): its `### ` line, the list of its values and references, its body, and
+/// its `#### ` sections. Another `#### ` line is text. Lines are counted from the `### ` line.
+pub fn parse_inside(e: &Entity, text: &str) -> Result<Fields, Malformed> {
+    let lines: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    let mut fields = Fields::new();
+    let mut i = 1;
+    while lines.get(i).is_some_and(|l| l.trim().is_empty()) {
+        i += 1;
+    }
+    while let Some(l) = lines.get(i).filter(|l| l.starts_with("- ")) {
+        let n = i + 1;
+        i += 1;
+        let Some((name, v)) = l[2..].split_once(": ") else { return bad(n, 1, "front_line") };
+        let Some(f) = e.field(name).filter(|f| matches!(f.place, Place::Front | Place::Heading)) else {
+            return bad(n, 3, "undeclared_field");
+        };
+        // the owner's key is the document's (§4.4)
+        if e.file.owner() == Some(name) {
+            return bad(n, 3, "owner_in_links");
+        }
+        if matches!(f.ty, Type::Ref(_)) {
+            let key = link_line(l).ok_or(Malformed { line: n, col: 1, rule: "link_line" })?.1;
+            let key = Value::Str(key.map_err(|rule| Malformed { line: n, col: name.len() + 5, rule })?);
+            match fields.get_mut(name) {
+                Some(Value::List(items)) if f.list => items.push(key),
+                Some(_) => return bad(n, 1, "field_twice"),
+                None => {
+                    fields.insert(name.to_string(), if f.list { Value::List(vec![key]) } else { key });
+                }
+            }
+            continue;
+        }
+        if fields.contains_key(name) {
+            return bad(n, 1, "field_twice");
+        }
+        let v = value::parse_front(f, v).or_else(|(c, rule)| bad(n, name.len() + 5 + c, rule))?;
+        if !matches!(&v, Value::List(x) if x.is_empty()) {
+            fields.insert(name.to_string(), v);
+        }
+    }
+    let mut body: Vec<&str> = Vec::new();
+    let mut sections: Vec<(&Field, Vec<&str>)> = Vec::new();
+    let mut fences = Fences::default();
+    let mut first = None;
+    for (j, l) in lines.iter().enumerate().skip(i) {
+        if fences.outside(l)
+            && let Some(title) = l.strip_prefix("#### ")
+            && let Some(f) = e.fields.iter().find(|f| matches!(&f.place, Place::Section(t) if t == title))
+        {
+            if sections.iter().any(|(x, _)| x.name == f.name) {
+                return bad(j + 1, 1, "section_twice");
+            }
+            sections.push((f, Vec::new()));
+            continue;
+        }
+        match sections.last_mut() {
+            Some((_, b)) => b.push(l),
+            None => {
+                if first.is_none() && !l.trim().is_empty() {
+                    first = Some(j + 1);
+                }
+                body.push(l);
+            }
+        }
+    }
+    if let Some(t) = trimmed(&body) {
+        let Some(b) = e.fields.iter().find(|f| f.place == Place::Body) else {
+            return bad(first.unwrap_or(1), 1, "text_before_section");
+        };
+        fields.insert(b.name.clone(), Value::Str(t));
+    }
+    for (f, b) in sections {
+        fields.insert(f.name.clone(), Value::Str(trimmed(&b).unwrap_or_default()));
+    }
+    Ok(fields)
+}
+
+/// Write a record kept inside a document in the standard form; `path` is its own, `<document>#<key>`.
+fn emit_inside(e: &Entity, path: &str, fields: &Fields, target: &dyn Fn(&Field, &str) -> Option<String>) -> String {
+    let mut blocks = vec![format!("### {}", split_inside(path).1.unwrap_or_default())];
+    let mut list = Vec::new();
+    for f in e.fields.iter().filter(|f| matches!(f.place, Place::Front | Place::Heading)) {
+        if e.file.owner() == Some(f.name.as_str()) {
+            continue;
+        }
+        let Some(v) = fields.get(&f.name) else { continue };
+        if !matches!(f.ty, Type::Ref(_)) {
+            if !matches!(v, Value::List(x) if x.is_empty()) {
+                list.push(format!("- {}: {}", f.name, value::emit_front(&f.ty, v)));
+            }
+            continue;
+        }
+        let keys = match v {
+            Value::List(items) => items.iter().collect(),
+            v => vec![v],
+        };
+        for k in keys {
+            if let Value::Str(k) = k {
+                list.push(format!("- {}: [{k}]({})", f.name, link_to(target(f, k).as_deref(), path, k)));
+            }
+        }
+    }
+    if !list.is_empty() {
+        blocks.push(list.join("\n"));
+    }
+    let text = |name: &str| match fields.get(name) {
+        Some(Value::Str(s)) => Some(s.as_str()),
+        _ => None,
+    };
+    if let Some(t) =
+        e.fields.iter().find(|f| f.place == Place::Body).and_then(|f| text(&f.name)).filter(|t| !t.is_empty())
+    {
+        blocks.push(t.to_string());
+    }
+    for f in &e.fields {
+        if let (Place::Section(title), Some(t)) = (&f.place, text(&f.name)) {
+            blocks.push(if t.is_empty() { format!("#### {title}") } else { format!("#### {title}\n\n{t}") });
+        }
+    }
+    blocks.join("\n\n") + "\n"
+}
+
+/// The text of a record kept inside a document with its `### ` line and its list taken from `standard`, its standard
+/// form: the engine's part of it (§11). The rest is left as a person wrote it.
+pub fn with_list(text: &str, standard: &str) -> String {
+    let end = |t: &str| {
+        let lines: Vec<&str> = t.split('\n').collect();
+        let mut i = 1;
+        while lines.get(i).is_some_and(|l| l.trim().is_empty()) {
+            i += 1;
+        }
+        while lines.get(i).is_some_and(|l| l.starts_with("- ")) {
+            i += 1;
+        }
+        lines[..i].iter().map(|l| l.len() + 1).sum::<usize>().min(t.len())
+    };
+    format!("{}{}", &standard[..end(standard)], &text[end(text)..])
+}
+
+/// The anchor GitHub gives the heading of a record inside a document (§6.1): lower case, without the dots.
+pub fn anchor(key: &str) -> String {
+    key.to_lowercase().replace('.', "")
+}
+
 /// The link of a reference to `key` from the record at `path`: the target's path relative to the record's folder,
 /// in `<…>` when it holds a space or a parenthesis. A target whose template cannot place the key (a slice past its
 /// end) is linked by the key alone, which `check` reports.
@@ -268,7 +437,13 @@ pub fn link_target(f: &Field, path: &str, key: &str) -> String {
 
 fn link_to(target: Option<&str>, path: &str, key: &str) -> String {
     let Some(target) = target else { return format!("{key}.md") };
-    let rel = link_from(path, &format!("/{target}"));
+    let (doc, inner) = split_inside(target);
+    let here = split_inside(path).0;
+    let rel = match inner {
+        Some(k) if doc == here => format!("#{}", anchor(k)),
+        Some(k) => format!("{}#{}", link_from(here, &format!("/{doc}")), anchor(k)),
+        None => link_from(here, &format!("/{target}")),
+    };
     if rel.contains([' ', '(', ')', '<', '>']) { format!("<{rel}>") } else { rel }
 }
 
@@ -281,6 +456,12 @@ fn link_line(l: &str) -> Option<(&str, Result<String, &'static str>)> {
     let (label, target) = label.split_once("](")?;
     let target = target.strip_suffix(')')?;
     let target = target.strip_prefix('<').and_then(|t| t.strip_suffix('>')).unwrap_or(target);
+    // a record inside a document is named by its label: its anchor has lost the key's dots and case
+    if let Some((_, frag)) = target.split_once('#') {
+        let key = crate::key::nfc(label).into_owned();
+        let ok = percent_decoded(frag) == anchor(&key).as_str();
+        return Some((name, if ok { Ok(key) } else { Err("link_label") }));
+    }
     let file = target.rsplit('/').next().unwrap_or(target);
     let Some(key) = file.strip_suffix(".md").filter(|k| !k.is_empty()) else { return Some((name, Err("link_path"))) };
     // the engine writes a key as it is, in NFC; a link written percent-encoded or in NFD names the same key (§11.1)

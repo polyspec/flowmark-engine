@@ -14,10 +14,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::doc;
 use crate::error::{Error, Result};
 use crate::fsio::{self, STATE_DIR};
 use crate::record::{self, Malformed};
-use crate::schema::{Entity, Place, Type};
+use crate::schema::{Entity, Place, Type, split_inside};
 use crate::value::{self, Fields, Value};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -48,6 +49,9 @@ pub struct EntityIndex {
     pub lookup: Lookup,
     /// The records whose file was renamed or moved since the last time they were taken (`Moves`).
     pub moves: Moves,
+    /// For an entity kept inside documents (§4.4): each document, with its size and mtime when it was read and the
+    /// keys it holds. Such a record's entry has no size, mtime or identity of its own; its hash is its text's.
+    pub docs: BTreeMap<String, (u64, u128, Vec<String>)>,
 }
 
 /// What an update of the index saw come and go, and the renames it found in them: a key whose file is gone and a
@@ -160,7 +164,9 @@ impl EntityIndex {
         // a file whose name is in NFD is at its place: its name is the key in another form (§5)
         flag(
             &mut self.lookup.misplaced,
-            place.is_none_or(|p| p != crate::key::nfc(&entry.path))
+            // a record inside a document is where its document is, and that is its owner's to report
+            !e.is_inside()
+                && place.is_none_or(|p| p != crate::key::nfc(&entry.path))
                 && (e.file.owner().is_none() || entry.front.is_ok()),
         );
         flag(&mut self.lookup.unreadable, entry.front.is_err());
@@ -341,7 +347,15 @@ fn read_entry(root: &Path, e: &Entity, rel: &str) -> Result<Option<Entry>> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(Error::io(&p, "read", err)),
     };
-    let mut front = match std::str::from_utf8(&bytes) {
+    let id = file_id::get_file_id(&p).ok();
+    Ok(Some(entry_of(e, rel, &bytes, size, mtime_ns, id)))
+}
+
+/// The entry of the record file at `rel` whose content is `bytes`.
+fn entry_of(e: &Entity, rel: &str, bytes: &[u8], size: u64, mtime_ns: u128, id: Option<file_id::FileId>) -> Entry {
+    let mut front = match std::str::from_utf8(bytes) {
+        // the sections of records of other entities are not this record's
+        Ok(t) if !e.holds.is_empty() => front_of(e, &doc::split(&e.holds, t).own),
         Ok(t) => front_of(e, t),
         Err(u) => Err(Malformed { line: 1, col: u.valid_up_to() + 1, rule: "utf8" }),
     };
@@ -351,8 +365,184 @@ fn read_entry(root: &Path, e: &Entity, rel: &str) -> Result<Option<Entry>> {
     {
         f.insert(name.to_string(), Value::Str(owner));
     }
-    let id = file_id::get_file_id(&p).ok();
-    Ok(Some(Entry { path: rel.to_string(), size, mtime_ns, hash: fnv(&bytes), id, front }))
+    Entry { path: rel.to_string(), size, mtime_ns, hash: fnv(bytes), id, front }
+}
+
+/// The records of `e` inside a document.
+struct Rows {
+    size: u64,
+    mtime_ns: u128,
+    rows: Vec<(String, Entry)>,
+}
+
+/// The records of `e` in the text of the document at `rel`.
+fn rows_of(e: &Entity, rel: &str, text: &str) -> Vec<(String, Entry)> {
+    let Some(at) = e.file.section_at() else { return Vec::new() };
+    let mut d = doc::split(e.titles(), text);
+    let owner = e.file.owner_of_doc(rel);
+    std::mem::take(&mut d.sections[at].rows)
+        .into_iter()
+        .map(|(k, t)| {
+            let mut front = record::parse_inside(e, &t);
+            if let Ok(f) = &mut front {
+                f.retain(|name, _| e.field(name).is_some_and(|x| x.place == Place::Front));
+                if let (Some(name), Some(o)) = (e.file.owner(), &owner) {
+                    f.insert(name.to_string(), Value::Str(o.clone()));
+                }
+            }
+            let path = format!("{rel}#{k}");
+            (k, Entry { path, size: 0, mtime_ns: 0, hash: fnv(t.as_bytes()), id: None, front })
+        })
+        .collect()
+}
+
+/// Read the document at `rel`; `None` when it is gone. One that is not UTF-8 holds no record that can be read.
+fn read_rows(root: &Path, e: &Entity, rel: &str) -> Result<Option<Rows>> {
+    let p = root.join(rel);
+    let gone = |err: &std::io::Error| err.kind() == std::io::ErrorKind::NotFound;
+    let (size, mtime_ns) = match stat(&p) {
+        Ok(x) => x,
+        Err(err) if gone(&err) => return Ok(None),
+        Err(err) => return Err(Error::io(&p, "stat", err)),
+    };
+    let bytes = match fs::read(&p) {
+        Ok(b) => b,
+        Err(err) if gone(&err) => return Ok(None),
+        Err(err) => return Err(Error::io(&p, "read", err)),
+    };
+    let rows = std::str::from_utf8(&bytes).map(|t| rows_of(e, rel, t)).unwrap_or_default();
+    Ok(Some(Rows { size, mtime_ns, rows }))
+}
+
+/// Bring the index to what the document at `rel` holds now (`None`: it is gone). Only the records that differ are put
+/// or taken. `false`, with the index half done, when a key is held twice: a scan of every document settles it.
+fn put_rows(root: &Path, e: &Entity, ix: &mut EntityIndex, rel: &str, now: Option<Rows>) -> bool {
+    let had = ix.docs.remove(rel).map(|d| d.2).unwrap_or_default();
+    let mut keys: Vec<String> = Vec::new();
+    let (size, mtime_ns, rows) = now.map_or((0, 0, None), |r| (r.size, r.mtime_ns, Some(r.rows)));
+    let here = rows.is_some();
+    for (k, entry) in rows.into_iter().flatten() {
+        if keys.contains(&k) {
+            return false;
+        }
+        if let Some(x) = ix.entries.get(&k) {
+            let other = split_inside(&x.path).0;
+            // the other document may be this one before it was renamed
+            if other != rel && root.join(other).exists() {
+                return false;
+            }
+            if *x == entry {
+                keys.push(k);
+                continue;
+            }
+        }
+        keys.push(k.clone());
+        ix.put(e, k, entry);
+    }
+    for k in had {
+        if !keys.contains(&k) && ix.entries.get(&k).is_some_and(|x| split_inside(&x.path).0 == rel) {
+            ix.take(e, &k);
+        }
+    }
+    if here {
+        ix.docs.insert(rel.to_string(), (size, mtime_ns, keys));
+    }
+    true
+}
+
+/// `refresh` for an entity kept inside documents: the documents whose stat does not settle them are read again.
+fn refresh_docs(root: &Path, e: &Entity, old: Option<EntityIndex>) -> Result<(EntityIndex, bool)> {
+    let hash = schema_hash(e);
+    let history = old.as_ref().map(|o| o.moves.history.clone()).unwrap_or_default();
+    let old = old.filter(|o| o.schema_hash == hash && o.duplicates.is_empty());
+    let fresh = old.is_none();
+    let mut stale = fresh;
+    let old_scanned = old.as_ref().map_or(0, |o| o.scanned_ns);
+    let mut ix = old.unwrap_or_else(|| EntityIndex { schema_hash: hash, ..Default::default() });
+    ix.moves.history = history.clone();
+    ix.scanned_ns = now_ns();
+    let scanned_ns = ix.scanned_ns;
+    let (mut found, _) = fsio::walk_stat(root, e.file.folder())?;
+    found.retain(|f| e.file.owner_of_doc(&f.rel).is_some());
+    found.sort_by(|a, b| a.rel.cmp(&b.rel));
+    let todo: Vec<&fsio::Found> = found
+        .iter()
+        .filter(|f| match (ix.docs.get(&f.rel), f.stat) {
+            (Some(d), Some((size, mtime))) => !(d.0 == size && d.1 == mtime && mtime < old_scanned),
+            _ => true,
+        })
+        .collect();
+    let read = fsio::par_map(&todo, |f| read_rows(root, e, &f.rel));
+    let mut clear = true;
+    let gone: Vec<String> =
+        ix.docs.keys().filter(|d| found.binary_search_by(|f| f.rel.as_str().cmp(d)).is_err()).cloned().collect();
+    for (f, rows) in todo.into_iter().zip(read) {
+        stale = true;
+        clear &= put_rows(root, e, &mut ix, &f.rel, rows?);
+    }
+    for d in gone {
+        stale = true;
+        clear &= put_rows(root, e, &mut ix, &d, None);
+    }
+    if !clear {
+        // a key held twice: from nothing, in the documents' order, the one at its owner's place or the first is the
+        // record
+        ix = EntityIndex { schema_hash: hash, scanned_ns, ..Default::default() };
+        ix.moves.history = history;
+        for f in &found {
+            let Some(r) = read_rows(root, e, &f.rel)? else { continue };
+            let mut keys = Vec::new();
+            let placed = e.file.owner_of_doc(&f.rel).and_then(|o| e.file.doc_path(&o)).as_deref() == Some(&f.rel);
+            for (k, entry) in r.rows {
+                match ix.entries.get(&k).map(|x| x.path.clone()) {
+                    Some(old) if !placed || split_inside(&old).0 == f.rel => ix.duplicates.push((k, entry.path)),
+                    Some(old) => {
+                        let at = e.file.match_path(&old).and_then(|(_, o)| e.file.doc_path(&o?));
+                        if at.as_deref() == Some(split_inside(&old).0) {
+                            ix.duplicates.push((k, entry.path));
+                        } else {
+                            ix.duplicates.push((k.clone(), old));
+                            ix.put(e, k, entry);
+                        }
+                    }
+                    None => {
+                        keys.push(k.clone());
+                        ix.put(e, k, entry);
+                    }
+                }
+            }
+            ix.docs.insert(f.rel.clone(), (r.size, r.mtime_ns, keys));
+        }
+        stale = true;
+    }
+    if fresh {
+        ix.moves = Moves { history: std::mem::take(&mut ix.moves.history), ..Default::default() };
+    }
+    ix.settle_moves();
+    Ok((ix, stale))
+}
+
+/// Bring the index to a file that is written but not yet on the disk (`Store::apply`): `rel` holds `text`, or is gone.
+pub fn overlay(root: &Path, e: &Entity, ix: &mut EntityIndex, rel: &str, text: Option<&str>) {
+    if e.is_inside() {
+        if e.file.owner_of_doc(rel).is_some() {
+            let now = text.map(|t| Rows { size: 0, mtime_ns: 0, rows: rows_of(e, rel, t) });
+            put_rows(root, e, ix, rel, now);
+        }
+        return;
+    }
+    if rel.split('/').next() != Some(e.file.folder()) || !e.claims(rel) {
+        return;
+    }
+    let Some(key) = rel.rsplit('/').next().and_then(|n| n.strip_suffix(".md")).map(crate::key::nfc) else { return };
+    match text {
+        Some(t) => {
+            ix.put(e, key.into_owned(), entry_of(e, rel, t.as_bytes(), 0, 0, None));
+        }
+        None => {
+            ix.take(e, &key);
+        }
+    }
 }
 
 fn insert(ix: &mut EntityIndex, e: &Entity, key: String, entry: Entry) {
@@ -381,6 +571,9 @@ pub fn scan(root: &Path, e: &Entity, old: Option<&EntityIndex>) -> Result<Entity
 /// the lookups, and only the files that changed, came or went are put or taken. Says whether the result differs
 /// from `old` (an entry read again, added or gone, or a racy entry whose recheck moves the scan time).
 pub fn refresh(root: &Path, e: &Entity, old: Option<EntityIndex>) -> Result<(EntityIndex, bool)> {
+    if e.is_inside() {
+        return refresh_docs(root, e, old);
+    }
     let hash = schema_hash(e);
     // the old index is changed in place only when it holds no duplicate: which file of a key is the record then
     // depends on the order of the walk, which a scan from nothing settles
@@ -465,7 +658,7 @@ fn index_path(root: &Path, e: &Entity) -> PathBuf {
 }
 
 /// The first bytes of an index file and the version of its layout.
-const MAGIC: &[u8; 8] = b"FMIX\0\0\0\x03";
+const MAGIC: &[u8; 8] = b"FMIX\0\0\0\x04";
 
 /// The index file: a flat binary layout, written and read in one pass (JSON took 180 ms to write and 145 ms to
 /// read for 100,000 records). Integers are little-endian; a string is its length (u32) and its UTF-8 bytes.
@@ -626,6 +819,16 @@ fn to_disk(e: &Entity, ix: &EntityIndex) -> Vec<u8> {
     for p in &ix.symlinks {
         o.str(p);
     }
+    o.u32(ix.docs.len());
+    for (p, (size, mtime, keys)) in &ix.docs {
+        o.str(p);
+        o.u64(*size);
+        o.u128(*mtime);
+        o.u32(keys.len());
+        for k in keys {
+            o.str(k);
+        }
+    }
     o.0
 }
 
@@ -650,6 +853,7 @@ fn known_rule(s: &str) -> &'static str {
         "link_line",
         "link_path",
         "link_label",
+        "owner_in_links",
     ];
     RULES.iter().find(|r| **r == s).copied().unwrap_or("unknown")
 }
@@ -699,6 +903,12 @@ fn from_disk(e: &Entity, bytes: &[u8]) -> Option<EntityIndex> {
     }
     for _ in 0..i.u32()? {
         ix.symlinks.push(i.str()?.to_string());
+    }
+    for _ in 0..i.u32()? {
+        let (p, size, mtime) = (i.str()?.to_string(), i.u64()?, i.u128()?);
+        let n = i.u32()?;
+        let keys = (0..n).map(|_| i.str().map(str::to_string)).collect::<Option<Vec<_>>>()?;
+        ix.docs.insert(p, (size, mtime, keys));
     }
     i.0.is_empty().then_some(ix)
 }
@@ -970,6 +1180,23 @@ fn update_paths(root: &Path, e: &Entity, ix: &mut EntityIndex, paths: &[(String,
         }
         let name = rel.rsplit('/').next().unwrap_or("");
         let p = root.join(rel);
+        if e.is_inside() {
+            // a document is read again; a folder that came or went is settled by a scan, which stats the documents
+            let doc = name.ends_with(".md") && name != "index.md";
+            if doc && e.file.owner_of_doc(rel).is_none() {
+                continue;
+            }
+            let twin = |d: &String| d != rel && crate::key::fold(d) == crate::key::fold(rel);
+            let settled = if doc && !(fold && ix.docs.keys().any(twin)) {
+                ix.duplicates.is_empty() && put_rows(root, e, ix, rel, read_rows(root, e, rel)?)
+            } else {
+                !doc && (p.is_file() || (!*settle && p.exists()))
+            };
+            if !settled {
+                return Ok(false);
+            }
+            continue;
+        }
         let settled = match name.strip_suffix(".md").filter(|_| name != "index.md") {
             Some(key) => put_file(root, e, ix, &crate::key::nfc(key), rel, fold)?,
             // a file that is not a record

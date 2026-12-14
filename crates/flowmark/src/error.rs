@@ -85,6 +85,11 @@ pub enum Error {
     Migrate {
         refusals: Vec<Refusal>,
     },
+    /// What one operation of `apply` was refused for, and which (from 0): nothing of it was written (§8).
+    At {
+        op: usize,
+        error: Box<Error>,
+    },
     /// An argument of the CLI or MCP call is missing or of the wrong shape.
     Argument {
         name: String,
@@ -109,6 +114,7 @@ impl Error {
             Error::Io { .. } => "io",
             Error::Migrate { .. } => "migrate",
             Error::Argument { .. } => "argument",
+            Error::At { error, .. } => error.code(),
         }
     }
 
@@ -126,10 +132,16 @@ impl Error {
             Error::Locked { .. } => 7,
             Error::Io { .. } => 8,
             Error::Argument { .. } => 2,
+            Error::At { error, .. } => error.exit_code(),
         }
     }
 
     pub fn to_json(&self) -> Json {
+        if let Error::At { op, error } = self {
+            let mut j = error.to_json();
+            j["op"] = (*op).into();
+            return j;
+        }
         let opt = |v: &Option<Value>| v.as_ref().map_or(Json::Null, to_json);
         let mut j = match self {
             Error::NotFound { entity, key } => json!({ "entity": entity, "key": key }),
@@ -154,6 +166,7 @@ impl Error {
             Error::Locked { holder } => json!({ "holder": holder }),
             Error::Io { path, op, kind, .. } => json!({ "path": path, "op": op, "kind": format!("{kind:?}") }),
             Error::Argument { name, rule } => json!({ "name": name, "rule": rule }),
+            Error::At { .. } => Json::Null, // above
             Error::Migrate { refusals } => json!({
                 "refusals": refusals
                     .iter()
@@ -185,6 +198,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Io { source, .. } => Some(source),
+            Error::At { error, .. } => Some(&**error),
             _ => None,
         }
     }

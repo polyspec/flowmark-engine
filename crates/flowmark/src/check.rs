@@ -1,16 +1,17 @@
 //! `check` (design §8, §4.5): read the whole store and report every problem; change nothing (K6).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use serde_json::{Value as Json, json};
 
+use crate::doc;
 use crate::error::Result;
 use crate::key;
 use crate::record;
-use crate::schema::{Place, Type};
+use crate::schema::{Place, Type, split_inside};
 use crate::store::Store;
 use crate::value::{self, Value};
 
@@ -166,7 +167,7 @@ impl Store {
             // reported in key order, as one thread would
             let entries: Vec<(&String, &crate::index::Entry)> = ix.entries.iter().collect();
             let read = crate::fsio::par_map(&entries, |(_, entry)| {
-                let text = std::fs::read_to_string(self.root.join(&entry.path)).ok()?;
+                let text = self.record_text(e, &entry.path).ok()??;
                 Some(record::parse_at(e, &entry.path, &text).map(|fields| {
                     let standard = self.emit(e, &entry.path, &fields).is_ok_and(|t| t == text);
                     let invalid = value::validate(&self.schema, e, &fields);
@@ -175,7 +176,9 @@ impl Store {
             });
             for ((k, entry), read) in entries.into_iter().zip(read) {
                 let path = entry.path.as_str();
-                *folders.entry(path.rsplit_once('/').map_or("", |x| x.0)).or_default() += 1;
+                if !e.is_inside() {
+                    *folders.entry(path.rsplit_once('/').map_or("", |x| x.0)).or_default() += 1;
+                }
                 if let Err(rule) = key::check(e.key_kind, k) {
                     problems.push(problem("key", path, &[("rule", rule.into())]));
                 }
@@ -255,17 +258,32 @@ impl Store {
                 }
             }
         }
+        self.check_docs(&mut problems)?;
         let head = if self.schema.machines.is_empty() {
             Head::NoMachine
         } else {
-            let paths: Vec<String> = machine_records.iter().map(|r| r.0.clone()).collect();
+            // the records of a document are in one file
+            let mut paths: Vec<String> = machine_records.iter().map(|r| split_inside(&r.0).0.to_string()).collect();
+            paths.sort();
+            paths.dedup();
             match head_texts(&self.root, &paths) {
                 Err(h) => h,
                 Ok(texts) => {
                     for (path, entity, field, now) in &machine_records {
-                        let Some(old_text) = texts.get(path) else { continue }; // new since HEAD: not compared
+                        let (file, key) = split_inside(path);
+                        let Some(old_text) = texts.get(file) else { continue }; // new since HEAD: not compared
                         let Some(e) = self.schema.entity(entity) else { continue };
-                        let Ok(old) = record::parse_at(e, path, old_text) else { continue };
+                        let old_text = match (e.titles().is_empty(), e.file.section_at(), key) {
+                            (true, ..) => old_text.clone(),
+                            (_, Some(at), Some(k)) => {
+                                let Some(t) = doc::split(e.titles(), old_text).row(at, k).map(str::to_string) else {
+                                    continue;
+                                };
+                                t
+                            }
+                            _ => doc::split(e.titles(), old_text).own,
+                        };
+                        let Ok(old) = record::parse_at(e, path, &old_text) else { continue };
                         let Some(Value::Str(was)) = old.get(*field) else { continue };
                         let Some(m) = self.schema.machine(entity, field) else { continue };
                         if was != now && !m.reachable(was).contains(now) {
@@ -281,5 +299,51 @@ impl Store {
             }
         };
         Ok(Report { records, problems, head })
+    }
+
+    /// The files that hold records of other entities, as files (§6.1): text before the first record of a section,
+    /// parts out of the standard order or spacing, and, beside an owner, a section the schema does not declare.
+    fn check_docs(&self, problems: &mut Vec<Problem>) -> Result<()> {
+        let mut seen: HashSet<String> = HashSet::new();
+        for e in self.schema.entities.iter().filter(|e| e.is_inside()) {
+            let beside = e.file.inside.as_ref().is_some_and(|i| i.beside.is_some());
+            let mut w = crate::fsio::walk(&self.root, e.file.folder())?;
+            w.records.sort();
+            for (rel, _) in w.records {
+                let Some(owner) = e.file.owner_of_doc(&rel) else { continue };
+                if !seen.insert(rel.clone()) {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(self.root.join(&rel)) else {
+                    if beside {
+                        problems.push(problem("malformed", &rel, &[("rule", "utf8".into())]));
+                    }
+                    continue;
+                };
+                let d = doc::split(e.titles(), &text);
+                for ((title, _), s) in e.titles().iter().zip(&d.sections) {
+                    if !s.stray.is_empty() {
+                        problems.push(problem(
+                            "malformed",
+                            &rel,
+                            &[("section", title.clone()), ("rule", "text_before_record".into())],
+                        ));
+                    }
+                }
+                if beside {
+                    if e.file.doc_path(&owner).as_deref() != Some(rel.as_str()) {
+                        let want = e.file.doc_path(&owner).unwrap_or_default();
+                        problems.push(problem("misplaced", &rel, &[("expected", want)]));
+                    }
+                    if d.own.lines().any(|l| l.starts_with("## ")) {
+                        problems.push(problem("malformed", &rel, &[("rule", "undeclared_section".into())]));
+                    }
+                }
+                if doc::join(e.titles(), &d) != text {
+                    problems.push(problem("not_standard_form", &rel, &[]));
+                }
+            }
+        }
+        Ok(())
     }
 }

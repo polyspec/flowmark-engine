@@ -1,18 +1,20 @@
 //! `migrate` (design §12): compare the last applied schema with the current one, plan the change of every record,
 //! refuse the plan while any record cannot follow, and run it through a plan file so that a crash resumes.
 
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 
 use serde_json::{Value as Json, json};
 
+use crate::doc;
 use crate::error::{Error, Refusal, Result};
 use crate::fsio::{self, Lock, STATE_DIR};
 use crate::record;
-use crate::schema::{Entity, Field, Place, Schema};
+use crate::schema::{Entity, Field, Place, Schema, Type, split_inside};
 use crate::store::Store;
 use crate::value::{self, Fields, Value};
 
-/// One record's change: write `text` at `to`, then remove `from` when it is another path.
+/// One file's change: write `text` at `to`, then remove `from` when it is another path. With no `to`, only remove.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Step {
     pub from: String,
@@ -102,21 +104,8 @@ fn convert(old: &Field, new: &Field, v: &Value) -> Option<Value> {
     value::parse_front(new, &text).ok()
 }
 
-fn plan_entity(s: &Store, old_schema: &Schema, oe: &Entity, ne: &Entity, plan: &mut Plan) -> Result<()> {
+fn plan_entity(s: &Store, was: &Schema, oe: &Entity, ne: &Entity, plan: &mut Plan) -> Result<()> {
     let w = fsio::walk(&s.root, oe.file.folder())?;
-    let removed: Vec<&Field> = oe
-        .fields
-        .iter()
-        .filter(|f| ne.field(&f.name).is_none() && !ne.fields.iter().any(|n| n.was.as_deref() == Some(&f.name)))
-        .collect();
-    let renames: Vec<(&str, &str, &str)> = s
-        .schema
-        .machines
-        .iter()
-        .filter(|m| m.entity == ne.name)
-        .flat_map(|m| m.renames.iter().map(move |(o, n)| (m.field.as_str(), o.as_str(), n.as_str())))
-        .collect();
-    let _ = old_schema;
     // in a folder that entities share, only this entity's files
     let mut rows: Vec<(String, String)> = w.records.into_iter().filter(|(rel, _)| oe.claims(rel)).collect();
     rows.sort();
@@ -130,73 +119,215 @@ fn plan_entity(s: &Store, old_schema: &Schema, oe: &Entity, ne: &Entity, plan: &
                 continue;
             }
         };
-        let mut new = Fields::new();
-        let mut ok = true;
-        for nf in &ne.fields {
-            let src = if oe.field(&nf.name).is_some() {
-                Some(nf.name.as_str())
-            } else {
-                nf.was.as_deref().filter(|w| oe.field(w).is_some())
-            };
-            let v = src.and_then(|x| old.get(x).map(|v| (oe.field(x), v)));
-            if nf.drop {
-                continue;
-            }
-            match v {
-                Some((Some(of), v)) => match convert(of, nf, v) {
-                    Some(mut v) => {
-                        for (field, from, to) in &renames {
-                            if *field == nf.name && v == Value::Str((*from).into()) {
-                                v = Value::Str((*to).into());
-                            }
-                        }
-                        new.insert(nf.name.clone(), v);
-                    }
-                    None => {
-                        plan.refusals.push(refusal(&ne.name, &key, &nf.name, "type"));
-                        ok = false;
-                    }
-                },
-                _ => {
-                    if let (Some(d), false, false) = (&nf.default, nf.optional, nf.list)
-                        && let Ok(v) = value::parse_front(nf, d)
-                    {
-                        new.insert(nf.name.clone(), v);
-                    }
-                }
-            }
-        }
-        for rf in &removed {
-            if old.contains_key(&rf.name) {
-                plan.refusals.push(refusal(&ne.name, &key, &rf.name, "field_removed"));
-                ok = false;
-            }
-        }
-        for (field, rule) in value::validate(&s.schema, ne, &new) {
-            plan.refusals.push(refusal(&ne.name, &key, &field, rule));
-            ok = false;
-        }
-        if !ok {
-            continue;
-        }
+        let Some(new) = follow(s, was, oe, ne, &key, &old, plan) else { continue };
         let Some(to) = ne.path_for(&key, &new) else {
             plan.refusals.push(refusal(&ne.name, &key, "", "key_template"));
             continue;
         };
         let new_text = s.emit(ne, &to, &new)?;
-        if to != rel {
-            let linked = ne.fields.iter().any(|f| {
-                matches!(f.place, Place::Section(_) | Place::Body)
-                    && matches!(new.get(&f.name), Some(Value::Str(t)) if !record::relative_links(t).is_empty())
-            });
-            if linked {
-                plan.refusals.push(refusal(&ne.name, &key, "", "relative_link"));
-                continue;
-            }
+        if to != rel && has_relative_links(ne, &new) {
+            plan.refusals.push(refusal(&ne.name, &key, "", "relative_link"));
+            continue;
         }
         if to != rel || new_text != text {
             plan.steps.push(Step { from: rel, to, text: new_text });
         }
+    }
+    Ok(())
+}
+
+/// The fields of a record of `oe` as a record of `ne` (§12), or the plan's refusals say why it cannot follow.
+fn follow(
+    s: &Store,
+    was: &Schema,
+    oe: &Entity,
+    ne: &Entity,
+    key: &str,
+    old: &Fields,
+    plan: &mut Plan,
+) -> Option<Fields> {
+    let renames: Vec<(&str, &str, &str)> = s
+        .schema
+        .machines
+        .iter()
+        .filter(|m| m.entity == ne.name)
+        .flat_map(|m| m.renames.iter().map(move |(o, n)| (m.field.as_str(), o.as_str(), n.as_str())))
+        .collect();
+    let removed = oe
+        .fields
+        .iter()
+        .filter(|f| ne.field(&f.name).is_none() && !ne.fields.iter().any(|n| n.was.as_deref() == Some(&f.name)));
+    let mut new = Fields::new();
+    let mut ok = true;
+    for nf in &ne.fields {
+        let src = if oe.field(&nf.name).is_some() {
+            Some(nf.name.as_str())
+        } else {
+            nf.was.as_deref().filter(|w| oe.field(w).is_some())
+        };
+        let v = src.and_then(|x| old.get(x).map(|v| (oe.field(x), v)));
+        if nf.drop {
+            continue;
+        }
+        match v {
+            Some((Some(of), v)) => match convert(of, nf, v) {
+                Some(mut v) => {
+                    for (field, from, to) in &renames {
+                        if *field == nf.name && v == Value::Str((*from).into()) {
+                            v = Value::Str((*to).into());
+                        }
+                    }
+                    new.insert(nf.name.clone(), v);
+                }
+                None => {
+                    plan.refusals.push(refusal(&ne.name, key, &nf.name, "type"));
+                    ok = false;
+                }
+            },
+            _ => {
+                if let (Some(d), false, false) = (&nf.default, nf.optional, nf.list)
+                    && let Ok(v) = value::parse_front(nf, d)
+                {
+                    new.insert(nf.name.clone(), v);
+                }
+            }
+        }
+    }
+    for rf in removed {
+        if old.contains_key(&rf.name) {
+            plan.refusals.push(refusal(&ne.name, key, &rf.name, "field_removed"));
+            ok = false;
+        }
+    }
+    // what the record breaks already is `check`'s to report: the change does not bring it
+    let had = if plan.base == Base::None { Vec::new() } else { value::validate(was, oe, old) };
+    for (field, rule) in value::validate(&s.schema, ne, &new) {
+        let from = ne.field(&field).and_then(|f| f.was.clone()).unwrap_or_else(|| field.clone());
+        if had.iter().any(|(f, r)| (*f == field || *f == from) && *r == rule) {
+            continue;
+        }
+        plan.refusals.push(refusal(&ne.name, key, &field, rule));
+        ok = false;
+    }
+    ok.then_some(new)
+}
+
+fn has_relative_links(e: &Entity, f: &Fields) -> bool {
+    e.fields.iter().any(|x| {
+        matches!(x.place, Place::Section(_) | Place::Body)
+            && matches!(f.get(&x.name), Some(Value::Str(t)) if !record::relative_links(t).is_empty())
+    })
+}
+
+/// The records of `e` on the disk: each with its path, key and text. A document is cut once for each section.
+fn records(s: &Store, e: &Entity) -> Result<Vec<(String, String, String)>> {
+    let mut files = fsio::walk(&s.root, e.file.folder())?.records;
+    files.sort();
+    let mut out = Vec::new();
+    for (rel, key) in files {
+        let ours = if e.is_inside() { e.file.owner_of_doc(&rel).is_some() } else { e.claims(&rel) };
+        if !ours {
+            continue;
+        }
+        let p = s.root.join(&rel);
+        let text = fs::read_to_string(&p).map_err(|err| Error::io(&p, "read", err))?;
+        match e.file.section_at() {
+            Some(at) => {
+                let mut d = doc::split(e.titles(), &text);
+                out.extend(
+                    std::mem::take(&mut d.sections[at].rows).into_iter().map(|(k, t)| (format!("{rel}#{k}"), k, t)),
+                );
+            }
+            None if e.holds.is_empty() => out.push((rel, key, text)),
+            None => out.push((rel, key, doc::split(&e.holds, &text).own)),
+        }
+    }
+    Ok(out)
+}
+
+/// The plan when either schema keeps records inside documents (§4.4): every file is made whole from the records it
+/// will hold, all are written, and then the files that hold nothing any more are removed. A crash between leaves the
+/// steps to run again.
+fn plan_documents(s: &Store, old: &Schema, plan: &mut Plan) -> Result<()> {
+    let mut before: BTreeSet<String> = BTreeSet::new();
+    let mut moved: Vec<(&Entity, String, String, Fields)> = Vec::new();
+    let mut place: HashMap<(&str, String), String> = HashMap::new();
+    for ne in &s.schema.entities {
+        let oe = old.entity(&ne.name).unwrap_or(ne);
+        for (rel, key, text) in records(s, oe)? {
+            before.insert(split_inside(&rel).0.to_string());
+            let fields = match record::parse_at(oe, &rel, &text) {
+                Ok(f) => f,
+                Err(m) => {
+                    plan.refusals.push(refusal(&ne.name, &key, "", &format!("malformed:{}:{}", m.line, m.rule)));
+                    continue;
+                }
+            };
+            let Some(new) = follow(s, old, oe, ne, &key, &fields, plan) else { continue };
+            let Some(to) = ne.path_for(&key, &new) else {
+                plan.refusals.push(refusal(&ne.name, &key, "", "key_template"));
+                continue;
+            };
+            let folder = |p: &str| split_inside(p).0.rsplit_once('/').map(|x| x.0.to_string());
+            if folder(&to) != folder(&rel) && has_relative_links(ne, &new) {
+                plan.refusals.push(refusal(&ne.name, &key, "", "relative_link"));
+                continue;
+            }
+            if let Some(other) = place.insert((ne.name.as_str(), key.clone()), to.clone()) {
+                plan.refusals.push(refusal(&ne.name, &key, "", &format!("duplicate_key:{other}")));
+            }
+            moved.push((ne, key, to, new));
+        }
+        // text in a document that is no record's, or a person's beside an owner, has no place to go
+        if let Some(at) = oe.file.section_at() {
+            let beside = oe.file.inside.as_ref().is_some_and(|i| i.beside.is_some());
+            for (rel, _) in fsio::walk(&s.root, oe.file.folder())?.records {
+                let Some(owner) = oe.file.owner_of_doc(&rel) else { continue };
+                let d = doc::split(oe.titles(), &s.file_text(&rel)?.unwrap_or_default());
+                if !d.sections[at].stray.is_empty() || (beside && s.beside_own(oe, &rel, &d.own).is_none()) {
+                    plan.refusals.push(refusal(&ne.name, &owner, "", "text_before_record"));
+                }
+            }
+        }
+    }
+    let mut after: BTreeMap<String, (&Entity, doc::Doc)> = BTreeMap::new();
+    for (e, key, to, fields) in &moved {
+        let text = record::emit_with(e, to, fields, &|f, k| match &f.ty {
+            Type::Ref(t) => {
+                place.get(&(t.as_str(), k.to_string())).cloned().or_else(|| f.target_file.as_ref()?.path_of(k))
+            }
+            _ => None,
+        });
+        let stands = record::parse_at(e, to, &text).is_ok_and(|b| b == *fields);
+        if let Some(field) = if stands { s.swallows(e, key, fields, &text) } else { Some(String::new()) } {
+            plan.refusals.push(refusal(&e.name, key, &field, "not_representable"));
+            continue;
+        }
+        let (file, _) = split_inside(to);
+        let (_, d) = after.entry(file.to_string()).or_insert_with(|| {
+            let sections = vec![doc::Section::default(); e.titles().len()];
+            (e, doc::Doc { own: String::new(), sections })
+        });
+        match e.file.section_at() {
+            Some(at) => {
+                d.put(at, key, &text);
+                if let Some(own) = s.beside_own(e, file, &d.own) {
+                    d.own = own;
+                }
+            }
+            None => d.own = text,
+        }
+    }
+    for (file, (e, d)) in &after {
+        let text = doc::join(e.titles(), d);
+        // a file whose name is spelt in NFD takes the key's form (§5)
+        let from = before.iter().find(|f| *f != file && *crate::key::nfc(f) == *file).unwrap_or(file).clone();
+        if from != *file || s.file_text(file)?.as_deref() != Some(text.as_str()) {
+            plan.steps.push(Step { from, to: file.clone(), text });
+        }
+    }
+    for file in before.into_iter().filter(|f| !after.contains_key(&*crate::key::nfc(f))) {
+        plan.steps.push(Step { from: file, to: String::new(), text: String::new() });
     }
     Ok(())
 }
@@ -250,9 +381,19 @@ impl Store {
             }
         };
         for oe in &old.entities {
-            if self.schema.entity(&oe.name).is_none() && !fsio::walk(&self.root, oe.file.folder())?.records.is_empty() {
+            let left = || -> Result<bool> {
+                if oe.is_inside() {
+                    return Ok(!records(self, oe)?.is_empty());
+                }
+                Ok(!fsio::walk(&self.root, oe.file.folder())?.records.is_empty())
+            };
+            if self.schema.entity(&oe.name).is_none() && left()? {
                 plan.refusals.push(refusal(&oe.name, "", "", "entity_removed"));
             }
+        }
+        if old.entities.iter().chain(&self.schema.entities).any(Entity::is_inside) {
+            plan_documents(self, &old, &mut plan)?;
+            return Ok(plan);
         }
         for ne in &self.schema.entities {
             let oe = old.entity(&ne.name).unwrap_or(ne);
@@ -292,6 +433,13 @@ impl Store {
             if stop == Some(i) {
                 return Ok(plan);
             }
+            if step.to.is_empty() {
+                let from = self.root.join(&step.from);
+                if from.exists() {
+                    fsio::remove(&from, &self.root)?;
+                }
+                continue;
+            }
             let to = self.root.join(&step.to);
             // each step is idempotent: the new file is written unless it already holds the text, then the old one
             // is removed if it is still there
@@ -300,7 +448,9 @@ impl Store {
             }
             if step.from != step.to {
                 let from = self.root.join(&step.from);
-                if from.exists() {
+                // (a file system that takes two spellings of a name for one has the new file there)
+                let same = file_id::get_file_id(&from).ok().is_some_and(|f| file_id::get_file_id(&to).ok() == Some(f));
+                if from.exists() && !same {
                     // a move may empty the old collection folder too: remove empty folders up to the root
                     fsio::remove(&from, &self.root)?;
                 }

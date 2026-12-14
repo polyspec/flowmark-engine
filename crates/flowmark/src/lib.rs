@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod check;
+pub mod doc;
 pub mod error;
 pub mod fsio;
 pub mod index;

@@ -40,6 +40,7 @@ fn cli_args(op: &str, pos: &[String], flags: &Map<String, Json>) -> Result<Json,
         "tree" => &["entity", "key", "field"],
         "list" | "count" => &["entity"],
         "insert" => &["entity", "fields"],
+        "apply" => &["ops"],
         "update" => &["entity", "key", "patch"],
         _ => return Err(usage(op, "unknown_operation")),
     };
@@ -48,7 +49,8 @@ fn cli_args(op: &str, pos: &[String], flags: &Map<String, Json>) -> Result<Json,
     }
     let mut args = Map::new();
     for (name, v) in positional.iter().zip(pos) {
-        let j = if matches!(*name, "fields" | "patch") { parse_json(name, v)? } else { Json::String(v.clone()) };
+        let j =
+            if matches!(*name, "fields" | "patch" | "ops") { parse_json(name, v)? } else { Json::String(v.clone()) };
         args.insert((*name).into(), j);
     }
     for (k, v) in flags {
