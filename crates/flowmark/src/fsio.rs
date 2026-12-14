@@ -299,7 +299,39 @@ fn exchange(a: &Path, b: &Path) -> io::Result<()> {
     unsupported_as_such(io::Error::last_os_error())
 }
 
-#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+/// On Windows `b` is replaced and what it held comes out beside it, in one call of the system; then that takes the
+/// place of `a`.
+#[cfg(windows)]
+fn exchange(a: &Path, b: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_UNABLE_TO_MOVE_REPLACEMENT_2,
+        ERROR_UNABLE_TO_REMOVE_REPLACED,
+    };
+    use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    let out = a.with_extension("out");
+    let (wa, wb, wo) = (wide(a), wide(b), wide(&out));
+    // SAFETY: all are NUL-terminated wide paths that live across the call; the reserved arguments are null
+    if unsafe { ReplaceFileW(wb.as_ptr(), wa.as_ptr(), wo.as_ptr(), 0, std::ptr::null(), std::ptr::null()) } != 0 {
+        return fs::rename(&out, a);
+    }
+    let e = io::Error::last_os_error();
+    match e.raw_os_error().map(|c| c as u32) {
+        // `b` was moved out and `a` did not come in: it goes back, unless another is there by now
+        Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2) => {
+            rename_no_replace(&out, b)?;
+            Err(e)
+        }
+        // held open by a program that lets it be renamed but not replaced: both are where they were
+        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_UNABLE_TO_REMOVE_REPLACED) => {
+            Err(io::Error::new(io::ErrorKind::Unsupported, e))
+        }
+        _ => Err(e),
+    }
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows)))]
 fn exchange(_: &Path, _: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
@@ -337,6 +369,42 @@ pub fn on_disk(root: &Path, rel: &str) -> String {
 /// Remove `target`, then each folder above it that is left empty, up to (not including) `stop`.
 pub fn remove(target: &Path, stop: &Path) -> Result<()> {
     fs::remove_file(target).map_err(|e| Error::io(target, "remove", e))?;
+    prune(target, stop)
+}
+
+/// `remove`, when `target` still holds `was`; `Ok(false)` when it does not, and then it is left as it is. The file is
+/// taken away whole first and looked at after, so that nothing saved meanwhile is removed unseen.
+pub fn remove_same(root: &Path, target: &Path, stop: &Path, was: &[u8]) -> Result<bool> {
+    let dir = tmp_dir(root);
+    fs::create_dir_all(&dir).map_err(|e| Error::io(&dir, "create_dir", e))?;
+    let out = dir.join(format!("{}-{}", std::process::id(), random_hex()));
+    match fs::rename(target, &out) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(Error::io(target, "remove", e)),
+    }
+    let same = fs::read(&out).is_ok_and(|b| b == was);
+    if !same {
+        // what a person saved goes back, unless a later save is there by now, which stays
+        match rename_no_replace(&out, target) {
+            Ok(()) => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) if e.kind() == io::ErrorKind::Unsupported && !target.exists() => {
+                return fs::rename(&out, target).map(|()| false).map_err(|e| Error::io(target, "rename", e));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
+            Err(e) => return Err(Error::io(target, "rename", e)),
+        }
+    }
+    fs::remove_file(&out).map_err(|e| Error::io(&out, "remove", e))?;
+    if same {
+        prune(target, stop)?;
+    }
+    Ok(same)
+}
+
+/// Remove the folders above a removed file that are empty now, up to `stop`, and flush the one that is left.
+fn prune(target: &Path, stop: &Path) -> Result<()> {
     let mut dir = target.parent();
     while let Some(d) = dir {
         if d == stop || !d.starts_with(stop) {

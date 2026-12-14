@@ -417,13 +417,10 @@ impl Store {
             (Some(t), Some(Some(was))) => fsio::replace_same(&self.root, &p, t.as_bytes(), was.as_bytes())?,
             (Some(t), Some(None)) => fsio::create_new(&self.root, &p, t.as_bytes())?,
             (Some(t), None) => fsio::replace(&self.root, &p, t.as_bytes()).map(|()| true)?,
-            (None, _) => {
-                let same = read.is_none() || self.disk_text(rel).ok() == read;
-                if same {
-                    self.remove_file(rel)?;
-                }
-                same
+            (None, Some(Some(was))) => {
+                fsio::remove_same(&self.root, &p, self.folder_of(rel).as_path(), was.as_bytes())?
             }
+            (None, _) => fsio::remove(&p, &self.folder_of(rel)).map(|()| true)?,
         };
         if !same {
             return Err(Error::Changed { path: rel.to_string() });
@@ -434,8 +431,9 @@ impl Store {
         Ok(())
     }
 
-    fn remove_file(&self, rel: &str) -> Result<()> {
-        fsio::remove(&self.root.join(rel), &self.root.join(rel.split('/').next().unwrap_or_default()))
+    /// The collection folder a file of the store is in.
+    fn folder_of(&self, rel: &str) -> PathBuf {
+        self.root.join(rel.split('/').next().unwrap_or_default())
     }
 
     /// Hold a file of `apply` back, and bring the indexes of its checks to it.
@@ -1755,7 +1753,7 @@ fn matches(v: Option<&Value>, p: &Pred) -> bool {
     }
 }
 
-#[cfg(all(test, not(windows)))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
@@ -1778,8 +1776,7 @@ erDiagram
 "#;
 
     /// A person saves into the document during every write of the engine, each time at another moment of it: every
-    /// save and every write is there at the end. Where two files cannot change places in one step (Windows), an
-    /// instant before the rename remains (§9).
+    /// save and every write is there at the end.
     #[test]
     fn saves_by_hand_and_writes_of_the_engine_lose_nothing() {
         const WRITES: usize = 200;
@@ -1824,5 +1821,49 @@ erDiagram
         });
         assert_eq!(st.get("card", "K").unwrap().fields["n"], Value::Int(WRITES as i64));
         assert_eq!(st.count("decision", &[]).unwrap(), WRITES);
+    }
+    /// A save and a delete of one document at once: one of them wins, and the other is told. A delete never takes a
+    /// save that it has not seen.
+    #[test]
+    fn a_delete_does_not_take_a_save_it_has_not_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("index.md"), INDEX).unwrap();
+        let st = Store::open(dir.path()).unwrap();
+        let mine = tempfile::tempdir().unwrap();
+        let n = |v: i64| Patch::from([("n".into(), Some(Value::Int(v)))]);
+        let (mut saves, mut deletes) = (0, 0);
+        // how long the hand waits: longer after a save that won, shorter after one that lost, so that the two meet
+        let mut wait = 0i64;
+        for i in 0..400 {
+            let key = format!("K{i}");
+            st.insert("card", Some(&key), Fields::from([("n".into(), Value::Int(0))])).unwrap();
+            let path = dir.path().join(format!("cards/{key}.md"));
+            let was = fs::read_to_string(&path).unwrap();
+            let next = was.replacen("n: 0\n", "n: 1\n", 1);
+            let start = std::sync::Barrier::new(2);
+            let (saved, deleted) = std::thread::scope(|sc| {
+                let hand = sc.spawn(|| {
+                    start.wait();
+                    let from = std::time::Instant::now();
+                    while (from.elapsed().as_nanos() as i64) < wait {
+                        std::hint::spin_loop();
+                    }
+                    fsio::replace_same(mine.path(), &path, next.as_bytes(), was.as_bytes()).unwrap()
+                });
+                start.wait();
+                let deleted = match st.delete("card", &key, &n(0)) {
+                    Ok(()) => true,
+                    Err(Error::Conflict { .. }) => false,
+                    Err(e) => panic!("{e}"),
+                };
+                (hand.join().unwrap(), deleted)
+            });
+            assert_ne!(saved, deleted, "{key}: saved {saved}, deleted {deleted}");
+            assert_eq!(fs::read_to_string(&path).ok(), saved.then_some(next), "{key}");
+            wait = (wait + if saved { 7_000 } else { -5_000 }).max(0);
+            saves += u32::from(saved);
+            deletes += u32::from(deleted);
+        }
+        println!("saves {saves} deletes {deletes} wait {wait}");
     }
 }
