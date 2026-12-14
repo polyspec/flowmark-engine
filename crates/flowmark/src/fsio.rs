@@ -236,7 +236,10 @@ fn turn(root: &Path) -> Result<(u64, String)> {
     let p = root.join(STATE_DIR).join("turn");
     let text = match fs::read_to_string(&p) {
         Ok(t) => t,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, String::new())),
+        // none, also where the engine cannot have a folder of its own: such a store is only read
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+            return Ok((0, String::new()));
+        }
         Err(e) => return Err(Error::io(&p, "read", e)),
     };
     let (n, path) = text.split_once('\n').unwrap_or((&text, ""));
