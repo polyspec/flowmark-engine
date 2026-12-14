@@ -26,6 +26,8 @@ pub enum Rule {
     KeyTypeElsewhere,
     /// An entity has no `%% file <template>` line, or a `%%` line inside an entity is not that one line.
     FileLine,
+    /// The schema's version is no whole number above 0, or is given twice.
+    Version,
     UnknownType,
     UnknownClause,
     ClauseNotAllowed,
@@ -95,6 +97,7 @@ impl Rule {
             KeyField => "key_field",
             KeyTypeElsewhere => "key_type_elsewhere",
             FileLine => "file_line",
+            Version => "version",
             UnknownType => "unknown_type",
             UnknownClause => "unknown_clause",
             ClauseNotAllowed => "clause_not_allowed",
@@ -524,9 +527,16 @@ pub struct Schema {
     /// In declaration order.
     pub entities: Vec<Entity>,
     pub machines: Vec<Machine>,
+    /// `%% version n` between the blocks of the erDiagram; 0 when it has none (§12.1).
+    pub version: u64,
 }
 
 impl Schema {
+    /// Whether the records of `self` are where `other` looks for them.
+    pub fn places_as(&self, other: &Schema) -> bool {
+        self.entities.iter().all(|e| other.entity(&e.name).is_none_or(|o| o.file.raw == e.file.raw))
+    }
+
     pub fn entity(&self, name: &str) -> Option<&Entity> {
         self.entities.iter().find(|e| e.name == name)
     }
@@ -585,15 +595,28 @@ impl Schema {
             machines.push(parse_state(body, line)?);
         }
         bind(&mut entities, &machines)?;
-        Ok(Schema { entities, machines })
+        Ok(Schema { entities, machines, version: version_of(body, line)? })
     }
 
     /// Read only an erDiagram block (the text after the opening fence), numbering its first line `first_line`.
     pub fn from_er(text: &str, first_line: usize) -> Result<Schema, SchemaError> {
         let mut entities = parse_er(text, first_line)?;
         bind(&mut entities, &[])?;
-        Ok(Schema { entities, machines: Vec::new() })
+        Ok(Schema { entities, machines: Vec::new(), version: version_of(text, first_line)? })
     }
+}
+
+/// The one `%% version n` line of an erDiagram, outside its entities.
+fn version_of(text: &str, first_line: usize) -> Result<u64, SchemaError> {
+    let mut found = None;
+    for (i, raw) in text.lines().enumerate() {
+        let Some(v) = raw.trim().strip_prefix("%% version ") else { continue };
+        match v.trim().parse::<u64>() {
+            Ok(n) if n > 0 && found.is_none() => found = Some(n),
+            _ => return err(first_line + i, indent(raw), Rule::Version, raw.trim()),
+        }
+    }
+    Ok(found.unwrap_or(0))
 }
 
 enum BlockKind {

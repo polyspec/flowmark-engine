@@ -245,6 +245,17 @@ fn records(s: &Store, e: &Entity) -> Result<Vec<(String, String, String)>> {
     Ok(out)
 }
 
+/// The record of the file `rel` when it is written by the new schema already: an owner whose document holds sections
+/// the old schema does not know.
+fn as_new(s: &Store, ne: &Entity, rel: &str, there: bool) -> Result<Option<Fields>> {
+    if there || ne.is_inside() || !ne.claims(rel) {
+        return Ok(None);
+    }
+    let text = s.file_text(rel)?.unwrap_or_default();
+    let own = if ne.holds.is_empty() { text } else { doc::split(&ne.holds, &text).own };
+    Ok(record::parse_at(ne, rel, &own).ok())
+}
+
 /// The plan when either schema keeps records inside documents (§4.4): every file is made whole from the records it
 /// will hold, all are written, and then the files that hold nothing any more are removed. A crash between leaves the
 /// steps to run again.
@@ -252,40 +263,67 @@ fn plan_documents(s: &Store, old: &Schema, plan: &mut Plan) -> Result<()> {
     let mut before: BTreeSet<String> = BTreeSet::new();
     let mut moved: Vec<(&Entity, String, String, Fields)> = Vec::new();
     let mut place: HashMap<(&str, String), String> = HashMap::new();
+    let mut seen: HashMap<(&str, String), Fields> = HashMap::new();
     for ne in &s.schema.entities {
         let oe = old.entity(&ne.name).unwrap_or(ne);
-        for (rel, key, text) in records(s, oe)? {
-            before.insert(split_inside(&rel).0.to_string());
-            let fields = match record::parse_at(oe, &rel, &text) {
-                Ok(f) => f,
-                Err(m) => {
-                    plan.refusals.push(refusal(&ne.name, &key, "", &format!("malformed:{}:{}", m.line, m.rule)));
+        // Each record is taken from where it is. What another program moved and committed is in the new place
+        // already, beside what is this machine's alone, still in the old one (§12.1).
+        for (e, there) in [(oe, false), (ne, true)] {
+            if there && oe.file.raw == ne.file.raw {
+                continue;
+            }
+            for (rel, key, text) in records(s, e)? {
+                if there && !e.is_inside() && old.entities.iter().any(|o| !o.is_inside() && o.claims(&rel)) {
                     continue;
                 }
-            };
-            let Some(new) = follow(s, old, oe, ne, &key, &fields, plan) else { continue };
-            let Some(to) = ne.path_for(&key, &new) else {
-                plan.refusals.push(refusal(&ne.name, &key, "", "key_template"));
-                continue;
-            };
-            let folder = |p: &str| split_inside(p).0.rsplit_once('/').map(|x| x.0.to_string());
-            if folder(&to) != folder(&rel) && has_relative_links(ne, &new) {
-                plan.refusals.push(refusal(&ne.name, &key, "", "relative_link"));
-                continue;
+                before.insert(split_inside(&rel).0.to_string());
+                let mut is_new = there;
+                let fields = match record::parse_at(e, &rel, &text) {
+                    Ok(f) => f,
+                    Err(m) => match as_new(s, ne, &rel, there)? {
+                        Some(f) => {
+                            is_new = true;
+                            f
+                        }
+                        None => {
+                            let rule = format!("malformed:{}:{}", m.line, m.rule);
+                            plan.refusals.push(refusal(&ne.name, &key, "", &rule));
+                            continue;
+                        }
+                    },
+                };
+                let new = if is_new { Some(fields) } else { follow(s, old, oe, ne, &key, &fields, plan) };
+                let Some(new) = new else { continue };
+                let Some(to) = ne.path_for(&key, &new) else {
+                    plan.refusals.push(refusal(&ne.name, &key, "", "key_template"));
+                    continue;
+                };
+                let folder = |p: &str| split_inside(p).0.rsplit_once('/').map(|x| x.0.to_string());
+                if folder(&to) != folder(&rel) && has_relative_links(ne, &new) {
+                    plan.refusals.push(refusal(&ne.name, &key, "", "relative_link"));
+                    continue;
+                }
+                let id = (ne.name.as_str(), key.clone());
+                if let Some(had) = seen.get(&id) {
+                    // the same record in both places is one; two that differ are the person's to choose between
+                    if !(there && *had == new) {
+                        plan.refusals.push(refusal(&ne.name, &key, "", &format!("duplicate_key:{}", place[&id])));
+                    }
+                    continue;
+                }
+                place.insert(id.clone(), to.clone());
+                seen.insert(id, new.clone());
+                moved.push((ne, key, to, new));
             }
-            if let Some(other) = place.insert((ne.name.as_str(), key.clone()), to.clone()) {
-                plan.refusals.push(refusal(&ne.name, &key, "", &format!("duplicate_key:{other}")));
-            }
-            moved.push((ne, key, to, new));
-        }
-        // text in a document that is no record's, or a person's beside an owner, has no place to go
-        if let Some(at) = oe.file.section_at() {
-            let beside = oe.file.inside.as_ref().is_some_and(|i| i.beside.is_some());
-            for (rel, _) in fsio::walk(&s.root, oe.file.folder())?.records {
-                let Some(owner) = oe.file.owner_of_doc(&rel) else { continue };
-                let d = doc::split(oe.titles(), &s.file_text(&rel)?.unwrap_or_default());
-                if !d.sections[at].stray.is_empty() || (beside && s.beside_own(oe, &rel, &d.own).is_none()) {
-                    plan.refusals.push(refusal(&ne.name, &owner, "", "text_before_record"));
+            // text in a document that is no record's, or a person's beside an owner, has no place to go
+            if let Some(at) = e.file.section_at() {
+                let beside = e.file.inside.as_ref().is_some_and(|i| i.beside.is_some());
+                for (rel, _) in fsio::walk(&s.root, e.file.folder())?.records {
+                    let Some(owner) = e.file.owner_of_doc(&rel) else { continue };
+                    let d = doc::split(e.titles(), &s.file_text(&rel)?.unwrap_or_default());
+                    if !d.sections[at].stray.is_empty() || (beside && s.beside_own(e, &rel, &d.own).is_none()) {
+                        plan.refusals.push(refusal(&ne.name, &owner, "", "text_before_record"));
+                    }
                 }
             }
         }
@@ -361,12 +399,17 @@ fn read_plan(s: &Store) -> Result<Option<(Vec<Step>, String)>> {
 impl Store {
     /// The plan of `migrate`, without running it.
     pub fn migrate_plan(&self) -> Result<Plan> {
+        self.plan_from(None)
+    }
+
+    /// `from`: the schema the records are of when none was applied.
+    fn plan_from(&self, from: Option<&str>) -> Result<Plan> {
         if let Some((steps, _)) = read_plan(self)? {
             return Ok(Plan { base: Base::Resume, steps, refusals: Vec::new() });
         }
         let (old_text, base) = match fs::read_to_string(applied_path(self)) {
             Ok(t) => (Some(t), Base::Applied),
-            Err(_) => match head_index(self) {
+            Err(_) => match from.map(str::to_string).or_else(|| head_index(self)) {
                 Some(t) => (Some(t), Base::Head),
                 None => (None, Base::None),
             },
@@ -412,12 +455,47 @@ impl Store {
     #[doc(hidden)]
     pub fn migrate_until(&self, stop: Option<usize>) -> Result<Plan> {
         let _lock = Lock::acquire(&self.root)?;
+        self.migrate_held(None, stop)
+    }
+
+    /// Give the store at `root` the schema `text` of a host (§12.1), moving its records to it. A schema with a
+    /// version is the host's word on what the records are to be: the same one changes nothing, a higher one is
+    /// applied, and a lower one is refused, with nothing written. A schema without one only makes new stores.
+    /// Whether anything was changed.
+    pub fn adopt(root: &std::path::Path, text: &str) -> Result<bool> {
+        let given = Store::with_schema(root, text.to_string())?;
+        let _lock = Lock::acquire(&given.root)?;
+        let index = given.root.join("index.md");
+        let now = fs::read_to_string(&index).map_err(|e| Error::io(&index, "read", e))?;
+        let applied = fs::read_to_string(applied_path(&given)).ok();
+        let plan = read_plan(&given)?.map(|(_, schema)| schema);
+        let version = |t: &str| Schema::from_index(t).map_or(0, |s| s.version);
+        // what the records are, or are being moved to
+        let store = [Some(now.as_str()), applied.as_deref(), plan.as_deref()].into_iter().flatten().map(version).max();
+        let store = store.unwrap_or(0);
+        if given.schema.version < store {
+            return Err(Error::Version { rule: "older", schema: given.schema.version, store });
+        }
+        if given.schema.version == 0 {
+            return Ok(false);
+        }
+        if plan.is_some() {
+            given.migrate_held(None, None)?;
+        } else if now == text && applied.as_deref() == Some(text) {
+            return Ok(false);
+        }
+        given.migrate_held(Some(&now), None)?;
+        Ok(true)
+    }
+
+    /// `migrate` under the lock.
+    fn migrate_held(&self, from: Option<&str>, stop: Option<usize>) -> Result<Plan> {
         fsio::clean_tmp(&self.root)?;
         let plan_path = self.plan_path();
         let (steps, schema_text, plan) = match read_plan(self)? {
             Some((steps, schema)) => (steps.clone(), schema, Plan { base: Base::Resume, steps, refusals: Vec::new() }),
             None => {
-                let plan = self.migrate_plan()?;
+                let plan = self.plan_from(from)?;
                 if !plan.refusals.is_empty() {
                     return Err(Error::Migrate { refusals: plan.refusals });
                 }
@@ -455,6 +533,10 @@ impl Store {
                     fsio::remove(&from, &self.root)?;
                 }
             }
+        }
+        let index = self.root.join("index.md");
+        if fs::read_to_string(&index).ok().as_deref() != Some(schema_text.as_str()) {
+            fsio::replace(&self.root, &index, schema_text.as_bytes())?;
         }
         fsio::replace(&self.root, &applied_path(self), schema_text.as_bytes())?;
         fs::remove_file(&plan_path).map_err(|e| Error::io(&plan_path, "remove", e))?;

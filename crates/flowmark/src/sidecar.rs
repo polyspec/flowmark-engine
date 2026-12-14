@@ -4,7 +4,8 @@
 //! A request is `{"surface": id, "root": dir, "cids"?: [..], "body": {"operation": op, ..}}`; the answer is
 //! `{"surface": id, "cids"?: [..], "body": result}`, and a failed request answers `{"error": {..}}` as its body.
 //! A surface first opens one store, a folder relative to its root: `{"operation": "open", "store": ".kanban",
-//! "schema"?: text}`. A store without an `index.md` is created with `schema` as its `index.md`. From then on the
+//! "schema"?: text}`. A store without an `index.md` is created with `schema` as its `index.md`; one that has records is moved to a `schema` of a higher version, and
+//! refuses one of a lower (`schema_version`, §12.1). From then on the
 //! surface's operations act on that store, and each change of its files, by anyone, is told to the surface as
 //! `{"surface": id, "body": {"event": "changed", "paths": [..], "entities": [..], "lost": bool}}`: the entities whose
 //! records the files at the paths hold; a path that is a folder, or no entity's, makes it null, which is any. `{"surface", "root", "closed":
@@ -18,6 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::api::{self, OPERATIONS};
 use crate::index::Watch;
+use crate::schema::Schema;
 use crate::{Error, Store};
 use serde_json::{Map, Value as Json, json};
 
@@ -29,6 +31,8 @@ type Subscribers = Arc<Mutex<Vec<(String, Json)>>>;
 struct Opened {
     watch: Watch,
     surfaces: Subscribers,
+    /// Names the entities of a changed file.
+    schema: Arc<Mutex<Schema>>,
 }
 
 #[derive(Default)]
@@ -73,13 +77,23 @@ impl Sidecar {
             std::fs::write(&index, schema).map_err(|e| Error::io(&index, "write", e))?;
         }
         let dir = std::fs::canonicalize(&dir).map_err(|e| Error::io(&dir, "open", e))?;
+        // the host's schema, when it says its version, is what the records are to be of (§12.1)
+        let migrated = match body.get("schema").and_then(Json::as_str) {
+            Some(schema) => Store::adopt(&dir, schema)?,
+            None => false,
+        };
         // the schema must read before the surface is bound to the store
         let schema = Store::open(&dir)?.schema;
+        if let Some(o) = self.stores.get(&dir) {
+            *o.schema.lock().unwrap_or_else(|p| p.into_inner()) = schema.clone();
+        }
         let key = surface.to_string();
         if self.surfaces.get(&key) != Some(&dir) {
             self.leave(&key);
             if !self.stores.contains_key(&dir) {
                 let surfaces: Subscribers = Arc::default();
+                let schema = Arc::new(Mutex::new(schema));
+                let names = Arc::clone(&schema);
                 let (subs, o, base) = (Arc::clone(&surfaces), Arc::clone(out), dir.clone());
                 let listener = Box::new(move |paths: Vec<PathBuf>, lost: bool| {
                     let rel: Vec<String> = paths
@@ -91,6 +105,7 @@ impl Sidecar {
                     if rel.is_empty() && !lost {
                         return;
                     }
+                    let schema = names.lock().unwrap_or_else(|p| p.into_inner());
                     for (_, s) in subs.lock().unwrap_or_else(|p| p.into_inner()).iter() {
                         let body = json!({
                             "event": "changed", "paths": rel, "entities": schema.entities_at(&rel), "lost": lost,
@@ -99,12 +114,12 @@ impl Sidecar {
                     }
                 });
                 let watch = Watch::start_with(&dir, Some(listener))?;
-                self.stores.insert(dir.clone(), Opened { watch, surfaces });
+                self.stores.insert(dir.clone(), Opened { watch, surfaces, schema });
             }
             self.stores[&dir].surfaces.lock().unwrap_or_else(|p| p.into_inner()).push((key.clone(), surface.clone()));
             self.surfaces.insert(key, dir.clone());
         }
-        Ok(json!({ "store": dir.to_string_lossy() }))
+        Ok(json!({ "store": dir.to_string_lossy(), "migrated": migrated }))
     }
 
     /// Unbind a surface from its store; the store's watch ends with its last surface.

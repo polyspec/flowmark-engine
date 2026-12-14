@@ -218,6 +218,12 @@ impl Store {
         let root = fs::canonicalize(root).map_err(|e| Error::io(root, "open", e))?;
         let p = root.join("index.md");
         let text = fs::read_to_string(&p).map_err(|e| Error::io(&p, "read", e))?;
+        Store::with_schema(&root, text)
+    }
+
+    /// The store at `root` read by the schema `text`, whatever its `index.md` holds.
+    pub(crate) fn with_schema(root: &Path, text: String) -> Result<Store> {
+        let root = fs::canonicalize(root).map_err(|e| Error::io(root, "open", e))?;
         let schema = Schema::from_index(&text).map_err(|e| Error::Schema {
             path: "index.md".into(),
             line: e.line,
@@ -281,7 +287,23 @@ impl Store {
 
     /// An unfinished migrate plan holds the store: every other operation waits for `migrate` (§12).
     pub(crate) fn not_migrating(&self) -> Result<()> {
-        if self.plan_path().exists() { Err(Error::Locked { holder: "migrate" }) } else { Ok(()) }
+        if self.plan_path().exists() {
+            return Err(Error::Locked { holder: "migrate" });
+        }
+        // an index.md written over by another program: its records are still of the schema last applied (§12.1)
+        match self.applied_schema() {
+            Some(a) if a.version > self.schema.version || !a.places_as(&self.schema) => {
+                let rule = if a.version > self.schema.version { "older" } else { "not_applied" };
+                Err(Error::Version { rule, schema: self.schema.version, store: a.version })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The schema the records were last moved to, when `index.md` is not that one any more.
+    pub(crate) fn applied_schema(&self) -> Option<Schema> {
+        let text = fs::read_to_string(self.root.join(STATE_DIR).join("applied").join("schema")).ok()?;
+        if text == self.schema_text { None } else { Schema::from_index(&text).ok() }
     }
 
     /// Run `f` holding the write lock, after removing what a crashed writer left (§9).
@@ -1605,7 +1627,36 @@ impl Store {
             })?
         };
         let has_more = keys.len() > q.limit;
-        let items = keys.into_iter().take(q.limit).map(|k| Item { record: self.read_fields(e, &k), key: k }).collect();
+        let keys = keys.into_iter().take(q.limit);
+        if !e.is_inside() {
+            let items = keys.map(|k| Item { record: self.read_fields(e, &k), key: k }).collect();
+            return Ok(Page { items, has_more });
+        }
+        // a document is read and cut once for the records of the page that it holds
+        let at = e.file.section_at().unwrap_or_default();
+        let keys: Vec<String> = keys.collect();
+        let paths: Vec<Option<String>> =
+            self.with_index(e, |ix| keys.iter().map(|k| ix.entries.get(k).map(|x| x.path.clone())).collect())?;
+        let mut docs: HashMap<String, doc::Doc> = HashMap::new();
+        let mut items = Vec::with_capacity(keys.len());
+        for (key, rel) in keys.into_iter().zip(paths) {
+            let gone = || Error::NotFound { entity: e.name.clone(), key: key.clone() };
+            let record = rel.ok_or_else(gone).and_then(|rel| {
+                let (file, _) = split_inside(&rel);
+                if !docs.contains_key(file) {
+                    let text = self.file_text(file)?.ok_or_else(gone)?;
+                    docs.insert(file.to_string(), doc::split(e.titles(), &text));
+                }
+                let text = docs[file].row(at, &key).ok_or_else(gone)?;
+                record::parse_at(e, &rel, text).map_err(|m| Error::Malformed {
+                    path: rel.clone(),
+                    line: m.line,
+                    col: m.col,
+                    rule: m.rule,
+                })
+            });
+            items.push(Item { key, record });
+        }
         Ok(Page { items, has_more })
     }
 

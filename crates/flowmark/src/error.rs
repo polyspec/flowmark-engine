@@ -76,6 +76,13 @@ pub enum Error {
     Locked {
         holder: &'static str,
     },
+    /// The records of the store are not of the schema in hand (§12.1): `older`, the store is of a newer version;
+    /// `not_applied`, its `index.md` is not the schema its records were last moved to.
+    Version {
+        rule: &'static str,
+        schema: u64,
+        store: u64,
+    },
     Io {
         path: String,
         op: &'static str,
@@ -111,6 +118,7 @@ impl Error {
             Error::Malformed { .. } => "malformed",
             Error::Schema { .. } => "schema",
             Error::Locked { .. } => "locked",
+            Error::Version { .. } => "schema_version",
             Error::Io { .. } => "io",
             Error::Migrate { .. } => "migrate",
             Error::Argument { .. } => "argument",
@@ -129,7 +137,7 @@ impl Error {
             | Error::Dangling { .. }
             | Error::Migrate { .. } => 5,
             Error::Malformed { .. } | Error::Schema { .. } => 6,
-            Error::Locked { .. } => 7,
+            Error::Locked { .. } | Error::Version { .. } => 7,
             Error::Io { .. } => 8,
             Error::Argument { .. } => 2,
             Error::At { error, .. } => error.exit_code(),
@@ -164,6 +172,7 @@ impl Error {
                 json!({ "path": path, "line": line, "col": col, "rule": rule, "subject": subject })
             }
             Error::Locked { holder } => json!({ "holder": holder }),
+            Error::Version { rule, schema, store } => json!({ "rule": rule, "schema": schema, "store": store }),
             Error::Io { path, op, kind, .. } => json!({ "path": path, "op": op, "kind": format!("{kind:?}") }),
             Error::Argument { name, rule } => json!({ "name": name, "rule": rule }),
             Error::At { .. } => Json::Null, // above

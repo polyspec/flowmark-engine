@@ -577,3 +577,119 @@ proptest! {
         drop(a);
     }
 }
+
+fn versioned(n: u64, text: &str) -> String {
+    text.replace("erDiagram\n", &format!("erDiagram\n    %% version {n}\n"))
+}
+
+fn refused(r: Result<impl std::fmt::Debug, Error>, want: &str) {
+    match r {
+        Err(Error::Version { rule, .. }) if rule == want => {}
+        x => panic!("{want}: {x:?}"),
+    }
+}
+
+/// Programs of two versions on one store: the newer moves it, the older is refused and changes nothing, whatever it
+/// writes over `index.md` by itself.
+#[test]
+fn a_schema_goes_up_and_never_down() {
+    let (v1, v2) = (versioned(1, &apart()), versioned(2, &inside()));
+    // from a store that said no version, too
+    for first in [apart(), v1.clone()] {
+        let (dir, st) = store_with(&first);
+        let root = dir.path();
+        st.insert("card", Some("K"), fields(&[("title", s("T"))])).unwrap();
+        ask(&st, "K", "p", "x");
+        st.insert("event", None, fields(&[("card", s("K")), ("by", s("x"))])).unwrap();
+        let rows = all(&st);
+        assert!(Store::adopt(root, &v2).unwrap());
+        assert!(!Store::adopt(root, &v2).unwrap(), "the same again");
+        let st = Store::open(root).unwrap();
+        assert_eq!(all(&st), rows);
+        assert_eq!(read(root, "index.md"), v2);
+        let whole = files(root);
+
+        refused(Store::adopt(root, &v1), "older");
+        refused(Store::adopt(root, &apart()), "older");
+        assert_eq!((read(root, "index.md"), files(root)), (v2.clone(), whole.clone()));
+
+        // written over by hand, or by a program that does not ask
+        for over in [&v1, &apart(), &versioned(2, &apart())] {
+            let st = reopen(root, over);
+            let rule = if over.contains("version 2") { "not_applied" } else { "older" };
+            refused(st.count("card", &[]), rule);
+            refused(st.insert("card", Some("N"), fields(&[("title", s("n"))])), rule);
+            refused(st.check().map(|c| c.problems.len()), rule);
+            if rule == "older" {
+                refused(Store::adopt(root, over), "older");
+            }
+            assert_eq!(files(root), whole);
+            assert!(Store::adopt(root, &v2).unwrap());
+            assert_eq!((read(root, "index.md"), files(root)), (v2.clone(), whole.clone()));
+        }
+        assert_eq!(all(&Store::open(root).unwrap()), rows);
+    }
+}
+
+/// A move cut at any step is finished by the same version, and a lower one cannot take it up.
+#[test]
+fn a_move_that_was_cut_is_not_taken_up_by_an_older_program() {
+    let (v1, v2) = (versioned(1, &apart()), versioned(2, &inside()));
+    let (dir, st) = store_with(&v1);
+    let root = dir.path();
+    Store::adopt(root, &v1).unwrap();
+    st.insert("card", Some("K"), fields(&[("title", s("T"))])).unwrap();
+    ask(&st, "K", "p", "x");
+    let rows = all(&st);
+    reopen(root, &v2).migrate_until(Some(1)).unwrap();
+    fs::write(root.join("index.md"), &v1).unwrap();
+    refused(Store::adopt(root, &v1), "older");
+    Store::adopt(root, &v2).unwrap();
+    assert_eq!(all(&Store::open(root).unwrap()), rows);
+    assert_eq!(read(root, "index.md"), v2);
+}
+
+/// A pull brings a card already in the new place and the new `index.md`, while what is this machine's is in the old.
+#[test]
+fn a_store_whose_committed_half_was_moved_elsewhere_is_moved_whole() {
+    for left in ["gone", "why", "other"] {
+        let (v1, v2) = (versioned(1, &apart()), versioned(2, &inside()));
+        let (dir, st) = store_with(&v1);
+        let root = dir.path();
+        Store::adopt(root, &v1).unwrap();
+        st.insert("card", Some("K"), fields(&[("title", s("T"))])).unwrap();
+        st.insert("decision", Some("D"), fields(&[("card", s("K")), ("text", s("why"))])).unwrap();
+        st.insert("event", None, fields(&[("card", s("K")), ("by", s("x"))])).unwrap();
+        let rows = all(&st);
+        let (there, _) = store_with(&v1);
+        Store::adopt(there.path(), &v1).unwrap();
+        let o = Store::open(there.path()).unwrap();
+        o.insert("card", Some("K"), fields(&[("title", s("T"))])).unwrap();
+        o.insert("decision", Some("D"), fields(&[("card", s("K")), ("text", s("why"))])).unwrap();
+        Store::adopt(there.path(), &v2).unwrap();
+        fs::write(root.join("cards/K.md"), read(there.path(), "cards/K.md")).unwrap();
+        if left != "gone" {
+            // what was never committed here is still in the old place: the same, or another text
+            let d = root.join("cards/K/decisions/D.md");
+            fs::write(&d, fs::read_to_string(&d).unwrap().replace("why", left)).unwrap();
+        } else {
+            fs::remove_dir_all(root.join("cards/K/decisions")).unwrap();
+        }
+        fs::write(root.join("index.md"), &v2).unwrap();
+        let before = files(root);
+        if left == "other" {
+            match Store::adopt(root, &v2) {
+                Err(Error::Migrate { refusals }) => {
+                    assert!(refusals[0].rule.starts_with("duplicate_key"), "{refusals:?}")
+                }
+                x => panic!("{x:?}"),
+            }
+            assert_eq!(files(root), before);
+            continue;
+        }
+        Store::adopt(root, &v2).unwrap();
+        let st = Store::open(root).unwrap();
+        assert_eq!(all(&st), rows);
+        assert_eq!(codes(&st), Vec::<String>::new());
+    }
+}
