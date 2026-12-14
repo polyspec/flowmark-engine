@@ -804,6 +804,7 @@ erDiagram
         %% line 검토 돌려보냄 · {title} when verdict = return
         %% line 결정 · {title}
         %% under {by} · {round}차 · [질문]({answers})에 대한 답
+        %% words by person = 사람 | reviewer = 검토자
         timekey id PK
         enum verdict "optional, one of pass | return"
         text title
@@ -894,7 +895,7 @@ fn a_flow_is_one_story_of_several_entities() {
         fields(&[
             ("card", s("K")),
             ("title", s("허가 알림만 남긴다")),
-            ("by", s("사람")),
+            ("by", s("person")),
             ("answers", s(q)),
             ("left", s("모두 끈다"))
         ])
@@ -905,7 +906,7 @@ fn a_flow_is_one_story_of_several_entities() {
             ("card", s("K")),
             ("title", s("허가 알림까지 꺼진다")),
             ("verdict", s("return")),
-            ("by", s("검토자")),
+            ("by", s("reviewer")),
             ("round", Value::Int(1)),
             ("text", s("결정과 다르다."))
         ])
@@ -928,8 +929,11 @@ fn a_flow_is_one_story_of_several_entities() {
     assert_eq!(read(root, "cards/K.md"), TOLD);
     assert!(matches!(st.delete("question", q, &Patch::new()), Err(Error::Referenced { .. })));
     // to files and back: the same records, then the same bytes
-    let text =
-        STORY.lines().filter(|l| !l.contains("%% line") && !l.contains("%% under")).collect::<Vec<_>>().join("\n");
+    let text = STORY
+        .lines()
+        .filter(|l| !l.contains("%% line") && !l.contains("%% under") && !l.contains("%% words"))
+        .collect::<Vec<_>>()
+        .join("\n");
     let mut parts = text.splitn(3, "in {card} flow 흐름");
     let apart = format!(
         "{}file {{card}}/decisions/{{id}}.md{}file {{card}}/questions/{{id}}.md{}",

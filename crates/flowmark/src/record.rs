@@ -387,7 +387,7 @@ fn heard(f: &Field, s: String) -> Option<Value> {
 /// Read the title of a flow's record, its mark and the line under it into `fields`: the index of the line after them.
 fn parse_shown(e: &Entity, shown: &Shown, lines: &[&str], fields: &mut Fields) -> Result<usize, Malformed> {
     let title = lines[0].strip_prefix("### ").unwrap_or_default().trim_end();
-    let Some((t, v)) = shown.titles.iter().find_map(|t| Some((t, t.read(title)?))) else {
+    let Some((t, v)) = shown.titles.iter().find_map(|t| Some((t, t.read(title, &shown.words)?))) else {
         return bad(1, 5, "flow_line");
     };
     let mut put = |name: &str, v: String, line: usize| {
@@ -402,7 +402,7 @@ fn parse_shown(e: &Entity, shown: &Shown, lines: &[&str], fields: &mut Fields) -
         put(name, v.clone(), 1)?;
     }
     let Some(l) = lines.get(2).filter(|l| !l.trim().is_empty()) else { return Ok(2.min(lines.len())) };
-    let Some(said) = shown.under.as_ref().and_then(|u| u.read(l.trim_end())) else {
+    let Some(said) = shown.under.as_ref().and_then(|u| u.read(l.trim_end(), &shown.words)) else {
         return bad(3, 1, "flow_line");
     };
     for (name, v) in said {
@@ -429,12 +429,12 @@ fn emit_shown<'a>(
     let mut told = Vec::new();
     if let Some(t) = shown.titles.iter().find(|t| t.when.iter().all(holds)) {
         let v = t.part.field.as_deref().and_then(get);
-        head = t.emit(v.as_deref()).unwrap_or_else(|| t.part.before.clone());
+        head = t.emit(v.as_deref(), &shown.words).unwrap_or_else(|| t.part.before.clone());
         told.extend(t.part.field.as_deref().into_iter().chain(t.when.iter().map(|w| w.0.as_str())));
     }
     let mut out = format!("### {head}\n{}", doc::mark(split_inside(path).1.unwrap_or_default()));
     if let Some(u) = &shown.under
-        && let Some(l) = u.emit(&get)
+        && let Some(l) = u.emit(&get, &shown.words)
     {
         out.push('\n');
         out.push_str(&l);

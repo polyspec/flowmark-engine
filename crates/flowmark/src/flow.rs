@@ -28,21 +28,62 @@ impl Part {
     }
 }
 
+/// The words the values of a field are shown as: `by person = 사람 | lead = 리드`. A value that has none is shown as it
+/// is, in quotes when it is itself one of the words.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Words(pub Vec<(String, Vec<(String, String)>)>);
+
+impl Words {
+    /// Read one field's. `None` when a value or a word is twice, or holds what a line is made of.
+    pub fn parse(s: &str) -> Option<(String, Vec<(String, String)>)> {
+        let (field, rest) = s.split_once(' ')?;
+        let pairs: Vec<(String, String)> =
+            rest.split(" | ").map(|p| p.split_once(" = ").map(|(v, w)| (v.into(), w.into()))).collect::<Option<_>>()?;
+        let plain = |t: &String| !t.is_empty() && t.trim() == t && !t.contains(['"', '·', '\n', '\r']);
+        let once = |i: usize, (v, w): &(String, String)| pairs[..i].iter().all(|(a, b)| a != v && b != w);
+        let ok = !field.is_empty() && pairs.iter().enumerate().all(|(i, p)| plain(&p.0) && plain(&p.1) && once(i, p));
+        ok.then(|| (field.into(), pairs))
+    }
+
+    fn of(&self, field: &str) -> &[(String, String)] {
+        self.0.iter().find(|(f, _)| f == field).map_or(&[], |(_, p)| p)
+    }
+
+    /// The word of a value, and whether the value must be quoted to be told from one.
+    fn say(&self, field: &str, v: &str) -> (String, bool) {
+        let of = self.of(field);
+        match of.iter().find(|(x, _)| x == v) {
+            Some((_, w)) => (w.clone(), false),
+            None => (v.to_string(), of.iter().any(|(_, w)| w == v)),
+        }
+    }
+
+    fn hear(&self, field: &str, v: String, quoted: bool) -> String {
+        if quoted {
+            return v;
+        }
+        self.of(field).iter().find(|(_, w)| *w == v).map_or(v, |(x, _)| x.clone())
+    }
+}
+
+/// A value a line holds: its words, and whether it stood in quotes.
+type Read<'a> = (String, bool, &'a str);
+
 fn quoted(v: &str) -> String {
     serde_json::Value::from(v).to_string()
 }
 
 /// The value at the start of `s`, up to `after` and then `end` or the end of the text: it and what follows `after`.
-fn value<'a>(s: &'a str, after: &str, end: Option<&str>) -> Option<(String, &'a str)> {
+fn value<'a>(s: &'a str, after: &str, end: Option<&str>) -> Option<Read<'a>> {
     if s.starts_with('"') {
         let mut it = serde_json::Deserializer::from_str(s).into_iter::<String>();
         let v = it.next()?.ok()?;
         let rest = s[it.byte_offset()..].strip_prefix(after)?;
-        return (rest.is_empty() || end.is_some_and(|e| rest.starts_with(e))).then_some((v, rest));
+        return (rest.is_empty() || end.is_some_and(|e| rest.starts_with(e))).then_some((v, true, rest));
     }
     let n = end.and_then(|e| s.find(e)).unwrap_or(s.len());
     let v = s[..n].strip_suffix(after)?;
-    (!v.is_empty() && v.trim() == v).then(|| (v.to_string(), &s[n..]))
+    (!v.is_empty() && v.trim() == v).then(|| (v.to_string(), false, &s[n..]))
 }
 
 /// A title: its words, and what those words say of the record (`when verdict = return`).
@@ -77,22 +118,19 @@ impl Title {
     }
 
     /// The title of `v`, the value of its field; `None` when the pattern has one and it is not given.
-    pub fn emit(&self, v: Option<&str>) -> Option<String> {
-        if self.part.field.is_none() {
-            return Some(self.part.before.clone());
-        }
+    pub fn emit(&self, v: Option<&str>, words: &Words) -> Option<String> {
+        let Some(field) = &self.part.field else { return Some(self.part.before.clone()) };
         let v = v?;
-        let plain = format!("{}{v}", self.part.before);
-        let reads = !v.contains(['\n', '\r']) && self.read(&plain) == Some(Some(v.to_string()));
+        let (w, literal) = words.say(field, v);
+        let plain = format!("{}{w}", self.part.before);
+        let reads = !literal && !w.contains(['\n', '\r']) && self.read(&plain, words) == Some(Some(v.to_string()));
         Some(if reads { plain } else { format!("{}{}", self.part.before, quoted(v)) })
     }
 
     /// Whether `s` is this title, and the value it holds.
-    pub fn read(&self, s: &str) -> Option<Option<String>> {
-        if self.part.field.is_none() {
-            return (s == self.part.before).then_some(None);
-        }
-        value(s.strip_prefix(&self.part.before)?, "", None).map(|(v, _)| Some(v))
+    pub fn read(&self, s: &str, words: &Words) -> Option<Option<String>> {
+        let Some(field) = &self.part.field else { return (s == self.part.before).then_some(None) };
+        value(s.strip_prefix(&self.part.before)?, "", None).map(|(v, q, _)| Some(words.hear(field, v, q)))
     }
 }
 
@@ -117,15 +155,16 @@ impl Under {
     }
 
     /// The line of the values `get` gives; `None` when none is given.
-    pub fn emit(&self, get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    pub fn emit(&self, get: &dyn Fn(&str) -> Option<String>, words: &Words) -> Option<String> {
         let have: Vec<(&Part, &str, String)> =
             self.0.iter().filter_map(|p| p.field.as_deref().and_then(|f| Some((p, f, get(f)?)))).collect();
         if have.is_empty() {
             return None;
         }
         let line = |q: &dyn Fn(&str) -> bool| {
-            let one = |(p, _, v): &(&Part, &str, String)| {
-                format!("{}{}{}", p.before, if q(v) { quoted(v) } else { v.clone() }, p.after)
+            let one = |(p, f, v): &(&Part, &str, String)| {
+                let (w, literal) = words.say(f, v);
+                format!("{}{}{}", p.before, if literal || q(&w) { quoted(v) } else { w }, p.after)
             };
             have.iter().map(one).collect::<Vec<_>>().join(SEP)
         };
@@ -137,18 +176,20 @@ impl Under {
         let same = |r: Vec<(String, String)>| {
             r.len() == have.len() && r.iter().zip(&have).all(|((f, v), (_, g, w))| f == g && v == w)
         };
-        Some(if self.read(&plain).is_some_and(same) { plain } else { line(&|_| true) })
+        Some(if self.read(&plain, words).is_some_and(same) { plain } else { line(&|_| true) })
     }
 
     /// The values of a line, each with its field; `None` when a part of it is none of the pattern's.
-    pub fn read(&self, s: &str) -> Option<Vec<(String, String)>> {
+    pub fn read(&self, s: &str, words: &Words) -> Option<Vec<(String, String)>> {
         let mut out = Vec::new();
         let mut rest = s;
         let mut parts = self.0.iter();
         loop {
             let (f, v, after) = parts.by_ref().find_map(|p| {
-                let (v, after) = value(rest.strip_prefix(&p.before)?, &p.after, Some(SEP))?;
-                Some((p.field.clone()?, v, after))
+                let (v, q, after) = value(rest.strip_prefix(&p.before)?, &p.after, Some(SEP))?;
+                let f = p.field.clone()?;
+                let v = words.hear(&f, v, q);
+                Some((f, v, after))
             })?;
             out.push((f, v));
             if after.is_empty() {
@@ -195,6 +236,11 @@ mod tests {
     #[test]
     fn a_line_reads_back_to_its_values() {
         let u = Under::parse("{by} · {at} · [질문]({answers})에 대한 답 · {round}차").unwrap();
+        let w = Words(vec![
+            Words::parse("by 가 = 사람 | a = 1").unwrap(),
+            Words::parse("round 1 = 처음 | 결정 = 차").unwrap(),
+            Words::parse("title 결정 = 가").unwrap(),
+        ]);
         let optional = |f: &str| f == "answers" || f == "round";
         assert_eq!(u.ambiguous(&optional), None);
         let t = Title::parse("결정 · {title}").unwrap();
@@ -206,13 +252,13 @@ mod tests {
                     want.push((f.to_string(), texts(&mut seed)));
                 }
             }
-            let line = u.emit(&|f| want.iter().find(|(g, _)| g == f).map(|(_, v)| v.clone())).unwrap();
+            let line = u.emit(&|f| want.iter().find(|(g, _)| g == f).map(|(_, v)| v.clone()), &w).unwrap();
             assert!(!line.contains('\n'), "{line}");
-            assert_eq!(u.read(&line), Some(want), "{line}");
+            assert_eq!(u.read(&line, &w), Some(want), "{line}");
             let v = texts(&mut seed);
-            let line = t.emit(Some(&v)).unwrap();
+            let line = t.emit(Some(&v), &w).unwrap();
             assert!(!line.contains('\n'), "{line}");
-            assert_eq!(t.read(&line), Some(Some(v)), "{line}");
+            assert_eq!(t.read(&line, &w), Some(Some(v)), "{line}");
         }
     }
 
@@ -224,10 +270,32 @@ mod tests {
             "at" => Some("12-14 18:41".to_string()),
             _ => Some("1".to_string()),
         };
-        assert_eq!(u.emit(&get).unwrap(), "검토자 · 12-14 18:41 · 1차");
+        assert_eq!(u.emit(&get, &Words::default()).unwrap(), "검토자 · 12-14 18:41 · 1차");
         let t = Title::parse("검토 돌려보냄 · {title} when verdict = return").unwrap();
-        assert_eq!(t.emit(Some("허가 알림까지 꺼진다")).unwrap(), "검토 돌려보냄 · 허가 알림까지 꺼진다");
+        assert_eq!(
+            t.emit(Some("허가 알림까지 꺼진다"), &Words::default()).unwrap(),
+            "검토 돌려보냄 · 허가 알림까지 꺼진다"
+        );
         assert_eq!(t.when, [("verdict".to_string(), "return".to_string())]);
+    }
+
+    #[test]
+    fn a_value_is_shown_in_its_word() {
+        let u = Under::parse("{by} · {state}").unwrap();
+        let w = Words(vec![
+            Words::parse("by person = 사람 | lead = 리드").unwrap(),
+            Words::parse("state asked = 답을 기다림").unwrap(),
+        ]);
+        for (by, line) in
+            [("person", "사람 · 답을 기다림"), ("개발자", "개발자 · 답을 기다림"), ("사람", "\"사람\" · 답을 기다림")]
+        {
+            let get = |f: &str| Some(if f == "by" { by } else { "asked" }.to_string());
+            assert_eq!(u.emit(&get, &w).unwrap(), line);
+            assert_eq!(u.read(line, &w).unwrap()[0].1, by);
+        }
+        for s in ["by", "by a", "by a = x | b = x", "by a = x | a = y", "by a = ", "by a = x · y"] {
+            assert_eq!(Words::parse(s), None, "{s}");
+        }
     }
 
     #[test]

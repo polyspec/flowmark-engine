@@ -6,7 +6,7 @@ board's timings on each platform (see README, CI and releases).
 ## 0.0.3
 
 - Entities can share one section of their owner's document (`%% in {card} flow T`): their records stand in the order of
-  time, each under a title and a line in plain words (`%% line`, `%% under`), from which the values are read back.
+  time, each under a title and a line in plain words (`%% line`, `%% under`, `%% words`), from which the values are read back.
 
 ## 0.0.2
 

@@ -6,7 +6,7 @@
 //! `tools/schema.py` is the reference this module was ported from for the erDiagram part; the state diagram,
 //! `required in` and `Machine` are new here and are tested in `tests/schema.rs`.
 
-use crate::flow::{Title, Under};
+use crate::flow::{Title, Under, Words};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
@@ -264,6 +264,7 @@ pub struct Held {
 pub struct Shown {
     pub titles: Vec<Title>,
     pub under: Option<Under>,
+    pub words: Words,
 }
 
 /// The path of a record inside a document: the document's path, `#`, and the record's key. No key and no template
@@ -787,13 +788,16 @@ fn parse_er(text: &str, first_line: usize) -> Result<Vec<Entity>, SchemaError> {
                 (_, Some(rest)) if file.is_none() => {
                     *file = Some(parse_inside(rest.trim_start(), n, col)?);
                 }
-                _ if t.starts_with("line ") || t.starts_with("under ") => {
+                _ if ["line ", "under ", "words "].iter().any(|w| t.starts_with(w)) => {
                     let Some(shown) = file.as_mut().and_then(|f| f.inside.as_mut()).and_then(|i| i.flow.as_mut())
                     else {
                         return err(n, col, Rule::FlowLine, s);
                     };
                     let read = if let Some(p) = t.strip_prefix("line ") {
                         Title::parse(p.trim()).map(|x| shown.titles.push(x))
+                    } else if let Some(p) = t.strip_prefix("words ") {
+                        let new = |x: &(String, _)| shown.words.0.iter().all(|y| y.0 != x.0);
+                        Words::parse(p.trim()).filter(new).map(|x| shown.words.0.push(x))
                     } else {
                         let one = shown.under.is_none();
                         t.strip_prefix("under ")
@@ -1153,6 +1157,18 @@ fn check_flows(entities: &[Entity]) -> Result<(), SchemaError> {
             }
             if let Some(p) = u.ambiguous(&|name| field(name).is_some_and(|f| f.optional)) {
                 return bad(p.field.as_deref().unwrap_or_default());
+            }
+        }
+        // words for the values of a field that a line shows
+        for (name, pairs) in &shown.words.0 {
+            let here = |p: &crate::flow::Part| p.field.as_deref() == Some(name);
+            let shows = shown.titles.iter().any(|t| here(&t.part)) || shown.under.iter().any(|u| u.0.iter().any(here));
+            let known = |f: &Field| match &f.ty {
+                Type::Enum(vs) => pairs.iter().all(|(v, _)| vs.contains(v)),
+                t => *t == Type::Text,
+            };
+            if !shows || !field(name).is_some_and(known) {
+                return bad(name);
             }
         }
         let beside = i.beside.as_ref().map(|b| b.raw.clone());

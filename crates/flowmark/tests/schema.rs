@@ -408,6 +408,12 @@ fn the_records_of_a_flow_say_how_they_read() {
         ("flow 흐름", e, "no title"),
         (d, "flow 흐름\n%% line 결정 · 뜻 · {title}", "two entities' titles that one text reads as"),
         (d, "section 이벤트\n%% line 메모 · {title}", "a line where there is no flow"),
+        (d, "flow 흐름\n%% line 메모 · {title}\n%% words by lead = 리드", "words for what is not shown"),
+        (
+            "flow 흐름\n%% line 결정 · {title}\n%% under {verdict}\n%% words verdict no = 아니오",
+            e,
+            "a word for no value",
+        ),
         ("flow 흐름\n%% line 결정 · {title} when verdict = return", e, "a record with no title"),
         ("flow 흐름\n%% line 가 when verdict = no\n%% line 결정 · {title}", e, "a value that is none"),
         ("flow 흐름\n%% line 가 when by = a\n%% line 결정 · {title}", e, "a field whose values are not known"),

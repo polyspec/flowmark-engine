@@ -4,7 +4,7 @@
 
 use crate::key;
 use crate::record::Fences;
-use crate::schema::{Held, KeyKind};
+use crate::schema::{Held, KeyKind, Shown};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Section {
@@ -72,8 +72,8 @@ pub fn split(titles: &[Held], text: &str) -> Doc {
             {
                 if let Some(k) = lines.peek().copied().and_then(marked).filter(|k| key::is_timekey(k)) {
                     let reads = |h: &Held| {
-                        let shown = h.flow.iter().flat_map(|f| &f.titles);
-                        h.title == titles[i].title && shown.into_iter().any(|x| x.read(t.trim_end()).is_some())
+                        let shows = |f: &Shown| f.titles.iter().any(|x| x.read(t.trim_end(), &f.words).is_some());
+                        h.title == titles[i].title && h.flow.as_ref().is_some_and(shows)
                     };
                     held.push((titles.iter().position(reads).unwrap_or(i), Some(k.to_string()), vec![l]));
                     continue;
