@@ -693,3 +693,44 @@ fn a_store_whose_committed_half_was_moved_elsewhere_is_moved_whole() {
         assert_eq!(codes(&st), Vec::<String>::new());
     }
 }
+
+/// A file that does not read keeps no store from opening: it stays as it was, and only one that would have to move is
+/// refused.
+#[test]
+fn what_does_not_read_and_need_not_move_stays() {
+    let plain = |n: u64| {
+        versioned(n, &apart().replace("text tag \"optional\"", "text tag \"optional\"\n        text more \"optional\""))
+    };
+    let (dir, st) = store_with(&versioned(1, &apart()));
+    let root = dir.path();
+    st.insert("card", Some("K"), fields(&[("title", s("T"))])).unwrap();
+    st.insert("decision", Some("D"), fields(&[("card", s("K"))])).unwrap();
+    let broken = "---\nnope: 1\n---\n\n# B\n";
+    fs::write(root.join("cards/B.md"), broken).unwrap();
+    let before = files(root);
+    assert!(Store::adopt(root, &plain(2)).unwrap());
+    assert_eq!(files(root), before);
+    // to documents: the broken card stays, the rest is moved; then a broken row in a document stays in it
+    assert!(Store::adopt(root, &versioned(3, &inside())).unwrap());
+    assert_eq!(read(root, "cards/B.md"), broken);
+    let k = read(root, "cards/K.md").replace("### D\n", "### D\n\n- nope: 1\n");
+    fs::write(root.join("cards/K.md"), &k).unwrap();
+    let titled = inside().replace("section 이벤트", "section 일어난일");
+    assert!(Store::adopt(root, &versioned(4, &titled)).unwrap());
+    assert_eq!((read(root, "cards/B.md"), read(root, "cards/K.md")), (broken.to_string(), k.clone()));
+    // it would have to move: nothing is
+    match Store::adopt(root, &versioned(5, &apart())) {
+        Err(Error::Migrate { refusals }) => assert_eq!(refusals[0].key, "D", "{refusals:?}"),
+        x => panic!("{x:?}"),
+    }
+    assert_eq!(read(root, "cards/K.md"), k);
+    // a code block left open would take in the records that come to stand under it
+    let (dir, st) = store_with(&versioned(1, &apart()));
+    let root = dir.path();
+    st.insert("card", Some("K"), fields(&[("title", s("T"))])).unwrap();
+    st.insert("decision", Some("D"), fields(&[("card", s("K"))])).unwrap();
+    fs::write(root.join("cards/K.md"), "---\nnope: 1\n---\n\n# B\n\n```\nopen\n").unwrap();
+    let before = files(root);
+    assert!(matches!(Store::adopt(root, &versioned(2, &inside())), Err(Error::Migrate { .. })));
+    assert_eq!(files(root), before);
+}

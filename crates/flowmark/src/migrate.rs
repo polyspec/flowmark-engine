@@ -114,6 +114,8 @@ fn plan_entity(s: &Store, was: &Schema, oe: &Entity, ne: &Entity, plan: &mut Pla
         let text = fs::read_to_string(&p).map_err(|e| Error::io(&p, "read", e))?;
         let old = match record::parse_at(oe, &rel, &text) {
             Ok(f) => f,
+            // one that does not read and need not move stays as it is, `check`'s to report
+            Err(_) if plan.base != Base::None && oe.file.raw == ne.file.raw => continue,
             Err(m) => {
                 plan.refusals.push(refusal(&ne.name, &key, "", &format!("malformed:{}:{}", m.line, m.rule)));
                 continue;
@@ -264,6 +266,8 @@ fn plan_documents(s: &Store, old: &Schema, plan: &mut Plan) -> Result<()> {
     let mut moved: Vec<(&Entity, String, String, Fields)> = Vec::new();
     let mut place: HashMap<(&str, String), String> = HashMap::new();
     let mut seen: HashMap<(&str, String), Fields> = HashMap::new();
+    // what does not read and need not move: kept as it is, `check`'s to report
+    let mut left: Vec<(&Entity, String, String, String)> = Vec::new();
     for ne in &s.schema.entities {
         let oe = old.entity(&ne.name).unwrap_or(ne);
         // Each record is taken from where it is. What another program moved and committed is in the new place
@@ -284,6 +288,10 @@ fn plan_documents(s: &Store, old: &Schema, plan: &mut Plan) -> Result<()> {
                         Some(f) => {
                             is_new = true;
                             f
+                        }
+                        None if plan.base != Base::None && oe.file.raw == ne.file.raw => {
+                            left.push((ne, rel, key, text));
+                            continue;
                         }
                         None => {
                             let rule = format!("malformed:{}:{}", m.line, m.rule);
@@ -356,8 +364,31 @@ fn plan_documents(s: &Store, old: &Schema, plan: &mut Plan) -> Result<()> {
             None => d.own = text,
         }
     }
+    let mut kept: BTreeSet<String> = BTreeSet::new();
+    for (e, rel, key, text) in left {
+        let (file, _) = split_inside(&rel);
+        kept.insert(file.to_string());
+        let (_, d) = after.entry(file.to_string()).or_insert_with(|| {
+            (e, doc::Doc { own: String::new(), sections: vec![doc::Section::default(); e.titles().len()] })
+        });
+        match e.file.section_at() {
+            Some(at) => {
+                d.put(at, &key, &text);
+                if let Some(own) = s.beside_own(e, file, &d.own) {
+                    d.own = own;
+                }
+            }
+            None => d.own = text,
+        }
+    }
     for (file, (e, d)) in &after {
         let text = doc::join(e.titles(), d);
+        // one that does not read must not take in the records that come to stand beside it
+        if kept.contains(file) && doc::split(e.titles(), &text) != *d {
+            let key = file.rsplit('/').next().unwrap_or(file).trim_end_matches(".md");
+            plan.refusals.push(refusal(&e.name, key, "", "malformed"));
+            continue;
+        }
         // a file whose name is spelt in NFD takes the key's form (§5)
         let from = before.iter().find(|f| *f != file && *crate::key::nfc(f) == *file).unwrap_or(file).clone();
         if from != *file || s.file_text(file)?.as_deref() != Some(text.as_str()) {
