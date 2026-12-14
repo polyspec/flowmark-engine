@@ -3,6 +3,11 @@
 Each release is a tag `vX.Y.Z` equal to the workspace version; its notes are its section here, followed by the
 board's timings on each platform (see README, CI and releases).
 
+## 0.0.3
+
+- Entities can share one section of their owner's document (`%% in {card} flow T`): their records stand in the order of
+  time, each under a title and a line in plain words (`%% line`, `%% under`), from which the values are read back.
+
 ## 0.0.2
 
 What a person saves is kept, whatever the engine does at that moment.

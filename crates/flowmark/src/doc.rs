@@ -4,7 +4,7 @@
 
 use crate::key;
 use crate::record::Fences;
-use crate::schema::KeyKind;
+use crate::schema::{Held, KeyKind};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Section {
@@ -29,9 +29,20 @@ fn block(lines: &[&str]) -> String {
     lines[a..=b].join("\n") + "\n"
 }
 
-/// Cut a file whose sections of records are `titles`. A section starts at its `## ` line and ends at the next `## `
+/// The line under the title of a record of a flow: where a link to the record goes, and its key (§6.2).
+pub fn mark(key: &str) -> String {
+    format!("<a id=\"{key}\"></a>")
+}
+
+/// The key of a `mark`.
+pub fn marked(line: &str) -> Option<&str> {
+    line.trim_end().strip_prefix("<a id=\"")?.strip_suffix("\"></a>")
+}
+
+/// Cut a file whose sections of records are `titles`. A record of a flow starts at a `### ` line with its mark under it,
+/// and is of the entity its title reads as; one that reads as none is given to the first, whose record it then breaks. A section starts at its `## ` line and ends at the next `## `
 /// line; a record starts at `### <key>`. Lines in a fenced code block are text.
-pub fn split(titles: &[(String, KeyKind)], text: &str) -> Doc {
+pub fn split(titles: &[Held], text: &str) -> Doc {
     let lf;
     let text = if text.contains("\r\n") {
         lf = text.replace("\r\n", "\n");
@@ -45,19 +56,31 @@ pub fn split(titles: &[(String, KeyKind)], text: &str) -> Doc {
     let mut at: Option<usize> = None;
     let mut fences = Fences::default();
     let mut any = false;
-    for l in text.split('\n') {
+    let mut lines = text.split('\n').peekable();
+    while let Some(l) = lines.next() {
         if fences.outside(l) {
             if let Some(t) = l.strip_prefix("## ") {
-                at = titles.iter().position(|(x, _)| x == t.trim_end());
+                at = titles.iter().position(|h| h.title == t.trim_end());
                 if let Some(i) = at {
                     any = true;
                     held.push((i, None, Vec::new()));
                     continue;
                 }
                 own.push(Vec::new());
+            } else if let (Some(i), Some(t)) = (at, l.strip_prefix("### "))
+                && titles[i].flow.is_some()
+            {
+                if let Some(k) = lines.peek().copied().and_then(marked).filter(|k| key::is_timekey(k)) {
+                    let reads = |h: &Held| {
+                        let shown = h.flow.iter().flat_map(|f| &f.titles);
+                        h.title == titles[i].title && shown.into_iter().any(|x| x.read(t.trim_end()).is_some())
+                    };
+                    held.push((titles.iter().position(reads).unwrap_or(i), Some(k.to_string()), vec![l]));
+                    continue;
+                }
             } else if let (Some(i), Some(k)) = (at, l.strip_prefix("### ")) {
                 let k = key::nfc(k.trim_end());
-                if key::check(titles[i].1, &k).is_ok() {
+                if key::check(titles[i].kind, &k).is_ok() {
                     held.push((i, Some(k.into_owned()), vec![l]));
                     continue;
                 }
@@ -91,24 +114,39 @@ pub fn split(titles: &[(String, KeyKind)], text: &str) -> Doc {
             None => s.stray = format!("{}\n{t}", s.stray),
         }
     }
+    // a flow is in the order of time, whatever the order in the file
+    for (h, s) in titles.iter().zip(&mut doc.sections) {
+        if h.flow.is_some() {
+            s.rows.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+    }
     doc
 }
 
 /// The file of a cut one: its own text, then each section that holds something.
-pub fn join(titles: &[(String, KeyKind)], doc: &Doc) -> String {
+pub fn join(titles: &[Held], doc: &Doc) -> String {
     let mut blocks: Vec<String> = Vec::new();
     if !doc.own.is_empty() {
         blocks.push(doc.own.clone());
     }
-    for ((title, _), s) in titles.iter().zip(&doc.sections) {
-        if s.rows.is_empty() && s.stray.is_empty() {
+    for (i, h) in titles.iter().enumerate() {
+        // the entities of a flow are one section, at the first of them
+        if titles[..i].iter().any(|x| x.title == h.title) {
             continue;
         }
-        blocks.push(format!("## {title}\n"));
-        if !s.stray.is_empty() {
-            blocks.push(s.stray.clone());
+        let of: Vec<&Section> =
+            titles.iter().zip(&doc.sections).filter(|(x, _)| x.title == h.title).map(|x| x.1).collect();
+        let mut rows: Vec<&(String, String)> = of.iter().flat_map(|s| &s.rows).collect();
+        let stray: Vec<String> = of.iter().filter(|s| !s.stray.is_empty()).map(|s| s.stray.clone()).collect();
+        if rows.is_empty() && stray.is_empty() {
+            continue;
         }
-        blocks.extend(s.rows.iter().map(|(_, t)| t.clone()));
+        if h.flow.is_some() {
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        blocks.push(format!("## {}\n", h.title));
+        blocks.extend(stray);
+        blocks.extend(rows.into_iter().map(|(_, t)| t.clone()));
     }
     blocks.join("\n")
 }
@@ -146,8 +184,9 @@ impl Doc {
 
 /// Whether a file's own text keeps clear of the records after it: no section of records in it, and no code block
 /// left open, which would take them in.
-pub fn own_stands(titles: &[(String, KeyKind)], own: &str) -> bool {
-    let after = (titles.first().map(|t| t.0.clone()).unwrap_or_default(), KeyKind::User);
+pub fn own_stands(titles: &[Held], own: &str) -> bool {
+    let title = titles.first().map(|t| t.title.clone()).unwrap_or_default();
+    let after = Held { title, kind: KeyKind::User, flow: None };
     let probe = Doc {
         own: own.to_string(),
         sections: vec![Section { stray: String::new(), rows: vec![("k".into(), "### k\n".into())] }],
@@ -162,8 +201,11 @@ pub fn own_stands(titles: &[(String, KeyKind)], own: &str) -> bool {
 
 /// Whether a record's text is one record to whoever reads the file: between two others of its section, it neither
 /// takes the next in nor is cut.
-pub fn row_stands(kind: KeyKind, text: &str) -> bool {
-    let titles = [("T".to_string(), kind), ("U".to_string(), KeyKind::User)];
+pub fn row_stands(held: &Held, text: &str) -> bool {
+    let titles = [
+        Held { title: "T".to_string(), ..held.clone() },
+        Held { title: "U".to_string(), kind: KeyKind::User, flow: None },
+    ];
     let row = |t: &str| Section { stray: String::new(), rows: vec![("x".into(), t.to_string())] };
     let probe = Doc { own: String::new(), sections: vec![row(text), row("### x\n")] };
     let back = split(&titles, &join(&titles, &probe));

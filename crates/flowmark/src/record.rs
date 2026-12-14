@@ -2,7 +2,8 @@
 //! `emit(parse(s)) == s` for every file in the standard form (K5); a file in another form whose meaning is clear is
 //! read, and `check` reports that its form is not the standard one.
 
-use crate::schema::{Entity, Field, Place, Type, split_inside};
+use crate::doc;
+use crate::schema::{Entity, Field, Place, Shown, Type, split_inside};
 use crate::value::{self, Fields, Value};
 
 /// The title of the section that holds a record's references, one link a line (§11).
@@ -275,7 +276,8 @@ pub fn emit_with(e: &Entity, path: &str, fields: &Fields, target: &dyn Fn(&Field
                 }
                 _ => Vec::new(),
             };
-            keys.into_iter().map(move |k| format!("- {}: [{k}]({})", f.name, link_to(target(f, k).as_deref(), path, k)))
+            keys.into_iter()
+                .map(move |k| format!("- {}: [{k}]({})", f.name, link_to(f, target(f, k).as_deref(), path, k)))
         })
         .collect();
     if !links.is_empty() {
@@ -290,6 +292,9 @@ pub fn parse_inside(e: &Entity, text: &str) -> Result<Fields, Malformed> {
     let lines: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
     let mut fields = Fields::new();
     let mut i = 1;
+    if let Some(shown) = e.file.inside.as_ref().and_then(|x| x.flow.as_ref()) {
+        i = parse_shown(e, shown, &lines, &mut fields)?;
+    }
     while lines.get(i).is_some_and(|l| l.trim().is_empty()) {
         i += 1;
     }
@@ -361,12 +366,93 @@ pub fn parse_inside(e: &Entity, text: &str) -> Result<Fields, Malformed> {
     Ok(fields)
 }
 
+/// A value as the words of a flow's line say it (§6.2).
+fn said(f: &Field, v: &Value) -> Option<String> {
+    match v {
+        Value::Str(s) => Some(s.clone()),
+        Value::List(_) => None,
+        v => Some(value::emit_front(&f.ty, v)),
+    }
+}
+
+/// The value those words say.
+fn heard(f: &Field, s: String) -> Option<Value> {
+    match f.ty {
+        Type::Int | Type::Real | Type::Bool => value::parse_front(f, &s).ok(),
+        Type::Ref(_) => Some(Value::Str(link_key(&s)?)),
+        _ => Some(Value::Str(s)),
+    }
+}
+
+/// Read the title of a flow's record, its mark and the line under it into `fields`: the index of the line after them.
+fn parse_shown(e: &Entity, shown: &Shown, lines: &[&str], fields: &mut Fields) -> Result<usize, Malformed> {
+    let title = lines[0].strip_prefix("### ").unwrap_or_default().trim_end();
+    let Some((t, v)) = shown.titles.iter().find_map(|t| Some((t, t.read(title)?))) else {
+        return bad(1, 5, "flow_line");
+    };
+    let mut put = |name: &str, v: String, line: usize| {
+        let f = e.field(name).and_then(|f| heard(f, v)).ok_or(Malformed { line, col: 1, rule: "flow_line" })?;
+        fields.insert(name.to_string(), f);
+        Ok(())
+    };
+    if let (Some(name), Some(v)) = (&t.part.field, v) {
+        put(name, v, 1)?;
+    }
+    for (name, v) in &t.when {
+        put(name, v.clone(), 1)?;
+    }
+    let Some(l) = lines.get(2).filter(|l| !l.trim().is_empty()) else { return Ok(2.min(lines.len())) };
+    let Some(said) = shown.under.as_ref().and_then(|u| u.read(l.trim_end())) else {
+        return bad(3, 1, "flow_line");
+    };
+    for (name, v) in said {
+        put(&name, v, 3)?;
+    }
+    Ok(3)
+}
+
+/// The title of a flow's record, its mark and the line under it, and the fields they say.
+fn emit_shown<'a>(
+    e: &Entity,
+    shown: &'a Shown,
+    path: &str,
+    fields: &Fields,
+    target: &dyn Fn(&Field, &str) -> Option<String>,
+) -> (String, Vec<&'a str>) {
+    let get = |name: &str| {
+        let f = e.field(name)?;
+        let v = said(f, fields.get(name)?)?;
+        Some(if matches!(f.ty, Type::Ref(_)) { link_to(f, target(f, &v).as_deref(), path, &v) } else { v })
+    };
+    let holds = |(name, v): &(String, String)| get(name).as_ref() == Some(v);
+    let mut head = String::new();
+    let mut told = Vec::new();
+    if let Some(t) = shown.titles.iter().find(|t| t.when.iter().all(holds)) {
+        let v = t.part.field.as_deref().and_then(get);
+        head = t.emit(v.as_deref()).unwrap_or_else(|| t.part.before.clone());
+        told.extend(t.part.field.as_deref().into_iter().chain(t.when.iter().map(|w| w.0.as_str())));
+    }
+    let mut out = format!("### {head}\n{}", doc::mark(split_inside(path).1.unwrap_or_default()));
+    if let Some(u) = &shown.under
+        && let Some(l) = u.emit(&get)
+    {
+        out.push('\n');
+        out.push_str(&l);
+        told.extend(u.0.iter().filter_map(|p| p.field.as_deref()));
+    }
+    (out, told)
+}
+
 /// Write a record kept inside a document in the standard form; `path` is its own, `<document>#<key>`.
 fn emit_inside(e: &Entity, path: &str, fields: &Fields, target: &dyn Fn(&Field, &str) -> Option<String>) -> String {
-    let mut blocks = vec![format!("### {}", split_inside(path).1.unwrap_or_default())];
+    let (head, told) = match e.file.inside.as_ref().and_then(|x| x.flow.as_ref()) {
+        Some(shown) => emit_shown(e, shown, path, fields, target),
+        None => (format!("### {}", split_inside(path).1.unwrap_or_default()), Vec::new()),
+    };
+    let mut blocks = vec![head];
     let mut list = Vec::new();
     for f in e.fields.iter().filter(|f| matches!(f.place, Place::Front | Place::Heading)) {
-        if e.file.owner() == Some(f.name.as_str()) {
+        if e.file.owner() == Some(f.name.as_str()) || told.contains(&f.name.as_str()) {
             continue;
         }
         let Some(v) = fields.get(&f.name) else { continue };
@@ -382,7 +468,7 @@ fn emit_inside(e: &Entity, path: &str, fields: &Fields, target: &dyn Fn(&Field, 
         };
         for k in keys {
             if let Value::Str(k) = k {
-                list.push(format!("- {}: [{k}]({})", f.name, link_to(target(f, k).as_deref(), path, k)));
+                list.push(format!("- {}: [{k}]({})", f.name, link_to(f, target(f, k).as_deref(), path, k)));
             }
         }
     }
@@ -412,6 +498,10 @@ pub fn with_list(text: &str, standard: &str) -> String {
     let end = |t: &str| {
         let lines: Vec<&str> = t.split('\n').collect();
         let mut i = 1;
+        // a flow's record has its mark under its title, and may have a line under that
+        if lines.get(1).copied().and_then(doc::marked).is_some() {
+            i = if lines.get(2).is_some_and(|l| !l.trim().is_empty()) { 3 } else { 2 };
+        }
         while lines.get(i).is_some_and(|l| l.trim().is_empty()) {
             i += 1;
         }
@@ -432,10 +522,13 @@ pub fn anchor(key: &str) -> String {
 /// in `<…>` when it holds a space or a parenthesis. A target whose template cannot place the key (a slice past its
 /// end) is linked by the key alone, which `check` reports.
 pub fn link_target(f: &Field, path: &str, key: &str) -> String {
-    link_to(f.target_file.as_ref().and_then(|t| t.path_of(key)).as_deref(), path, key)
+    link_to(f, f.target_file.as_ref().and_then(|t| t.path_of(key)).as_deref(), path, key)
 }
 
-fn link_to(target: Option<&str>, path: &str, key: &str) -> String {
+fn link_to(f: &Field, target: Option<&str>, path: &str, key: &str) -> String {
+    // a record of a flow has a mark of its own; GitHub makes that of another from its heading
+    let flow = f.target_file.as_ref().and_then(|t| t.inside.as_ref()).is_some_and(|i| i.flow.is_some());
+    let anchor = |k: &str| if flow { k.to_string() } else { anchor(k) };
     let Some(target) = target else { return format!("{key}.md") };
     let (doc, inner) = split_inside(target);
     let here = split_inside(path).0;
@@ -459,7 +552,8 @@ fn link_line(l: &str) -> Option<(&str, Result<String, &'static str>)> {
     // a record inside a document is named by its label: its anchor has lost the key's dots and case
     if let Some((_, frag)) = target.split_once('#') {
         let key = crate::key::nfc(label).into_owned();
-        let ok = percent_decoded(frag) == anchor(&key).as_str();
+        let frag = percent_decoded(frag);
+        let ok = frag == anchor(&key).as_str() || frag == key.as_str();
         return Some((name, if ok { Ok(key) } else { Err("link_label") }));
     }
     let file = target.rsplit('/').next().unwrap_or(target);
@@ -467,6 +561,16 @@ fn link_line(l: &str) -> Option<(&str, Result<String, &'static str>)> {
     // the engine writes a key as it is, in NFC; a link written percent-encoded or in NFD names the same key (§11.1)
     let key = crate::key::nfc(&percent_decoded(key)).into_owned();
     Some((name, if key == crate::key::nfc(label) { Ok(key) } else { Err("link_label") }))
+}
+
+/// The key a link's target alone says: its fragment, or its file's name.
+fn link_key(target: &str) -> Option<String> {
+    let t = target.strip_prefix('<').and_then(|t| t.strip_suffix('>')).unwrap_or(target);
+    let key = match t.split_once('#') {
+        Some((_, frag)) => frag,
+        None => t.rsplit('/').next()?.strip_suffix(".md")?,
+    };
+    (!key.is_empty()).then(|| crate::key::nfc(&percent_decoded(key)).into_owned())
 }
 
 /// `%XX` escapes decoded, when they spell UTF-8; the text as it is otherwise.

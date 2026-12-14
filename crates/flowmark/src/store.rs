@@ -860,7 +860,10 @@ impl Store {
         );
         for (path, what, detail, fix) in rows {
             let to = match split_inside(&path) {
-                (doc, Some(k)) => format!("{doc}#{}", record::anchor(k)),
+                (file, Some(k)) => {
+                    let flow = self.file_text(file)?.is_some_and(|t| t.contains(&doc::mark(k)));
+                    format!("{file}#{}", if flow { k.to_string() } else { record::anchor(k) })
+                }
                 _ => path.clone(),
             };
             let link = if to.contains([' ', '(', ')']) { format!("<{to}>") } else { to };
@@ -1040,13 +1043,17 @@ impl Store {
     /// another, or a code block left open. `None` when the text stands.
     pub(crate) fn swallows(&self, e: &Entity, key: &str, f: &Fields, text: &str) -> Option<String> {
         let stands = |t: &str| match &e.file.inside {
-            Some(_) => doc::row_stands(e.key_kind, t),
+            Some(i) => e.file.section_at().is_some_and(|at| doc::row_stands(&i.titles[at], t)),
             None => e.holds.is_empty() || doc::own_stands(&e.holds, t),
         };
         if stands(text) {
             return None;
         }
-        let alone = |t: &str| if e.is_inside() { format!("### {key}\n\n{t}\n") } else { format!("{t}\n") };
+        let alone = |t: &str| match &e.file.inside {
+            Some(i) if i.flow.is_some() => format!("### {key}\n{}\n\n{t}\n", doc::mark(key)),
+            Some(_) => format!("### {key}\n\n{t}\n"),
+            None => format!("{t}\n"),
+        };
         let of = e.fields.iter().find(|x| matches!(f.get(&x.name), Some(Value::Str(t)) if !stands(&alone(t))));
         Some(of.map_or(String::new(), |x| x.name.clone()))
     }

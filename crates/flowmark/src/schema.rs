@@ -241,13 +241,22 @@ pub struct Inside {
     pub section: String,
     /// The template of the document beside the owner's; its key is the owner's. `None` for the owner's own.
     pub beside: Option<Box<Template>>,
-    /// Every section of records the document holds, in declaration order, each with the kind of its keys.
-    pub titles: Vec<(String, KeyKind)>,
+    /// What the document holds, in declaration order.
+    pub titles: Vec<Held>,
     /// For a record of a flow (`%% in {owner} flow T`, §6.2), whose section other entities share: how it reads.
     pub flow: Option<Shown>,
     /// The other templates of the document's folder, when the document is the owner's own.
     before: Vec<Template>,
     after: Vec<Template>,
+}
+
+/// The records of one entity in a document: the title of their section and the kind of their keys. Entities of one flow
+/// have one title, and each its own place here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    pub title: String,
+    pub kind: KeyKind,
+    pub flow: Option<Shown>,
 }
 
 /// How a record of a flow reads (§6.2): its title, the first whose `when` holds, and the line under it.
@@ -395,7 +404,7 @@ impl Template {
     /// Which section of its document holds this entity's records.
     pub fn section_at(&self) -> Option<usize> {
         let i = self.inside.as_ref()?;
-        i.titles.iter().position(|(t, _)| *t == i.section)
+        i.titles.iter().position(|h| h.title == i.section && h.flow == i.flow)
     }
 
     /// What moves with the owner when the owner is renamed: the folder of the records under it, or the document
@@ -443,7 +452,7 @@ pub struct Entity {
     /// The templates of the entities declared after this one in the same folder.
     pub after: Vec<Template>,
     /// The sections of records of other entities that this entity's file holds (`%% in`), in declaration order.
-    pub holds: Vec<(String, KeyKind)>,
+    pub holds: Vec<Held>,
 }
 
 impl Entity {
@@ -454,7 +463,7 @@ impl Entity {
 
     /// The sections of records in the files this entity's records are in: its own when it holds some, else those of
     /// the document it is kept in. Empty for an entity whose file is its record alone.
-    pub fn titles(&self) -> &[(String, KeyKind)] {
+    pub fn titles(&self) -> &[Held] {
         match &self.file.inside {
             Some(i) => &i.titles,
             None => &self.holds,
@@ -1049,8 +1058,8 @@ fn place_inside(entities: &mut [Entity]) -> Result<(), SchemaError> {
         let i = e.file.inside.as_ref()?;
         Some((owner_entity(e)?, i.beside.as_ref().map(|b| b.expanded_by_key())))
     };
-    type Held = Vec<(String, KeyKind)>;
-    let mut held: Vec<((String, Option<String>), Held)> = Vec::new();
+    type Document = (String, Option<String>);
+    let mut held: Vec<(Document, Vec<Held>)> = Vec::new();
     for e in entities.iter() {
         let (Some(d), Some(i)) = (doc(e), &e.file.inside) else { continue };
         if i.section == crate::record::LINKS {
@@ -1069,17 +1078,15 @@ fn place_inside(entities: &mut [Entity]) -> Result<(), SchemaError> {
                 return err(e.line, 1, Rule::FolderShared, b.folder());
             }
         }
-        let row = (i.section.clone(), e.key_kind);
+        let row = Held { title: i.section.clone(), kind: e.key_kind, flow: i.flow.clone() };
         match held.iter_mut().find(|(k, _)| *k == d) {
-            Some((_, titles)) if titles.iter().any(|(t, _)| *t == i.section) => {
+            Some((_, titles)) => {
                 // the records of a flow are of several entities, all of them its own
-                let others = entities.iter().take_while(|o| o.line != e.line).filter(|o| doc(o).as_ref() == Some(&d));
-                let mut same = others.filter_map(|o| o.file.inside.as_ref()).filter(|o| o.section == i.section);
-                if i.flow.is_none() || same.any(|o| o.flow.is_none()) {
+                if titles.iter().any(|h| h.title == i.section && (h.flow.is_none() || i.flow.is_none())) {
                     return err(e.line, 1, Rule::SectionTwice, i.section.as_str());
                 }
+                titles.push(row);
             }
-            Some((_, titles)) => titles.push(row),
             None => held.push((d, vec![row])),
         }
     }
@@ -1138,7 +1145,9 @@ fn check_flows(entities: &[Entity]) -> Result<(), SchemaError> {
                 // a reference is a link, and only a reference is
                 let link = p.before.starts_with('[') && p.before.ends_with("](") && p.after.starts_with(')');
                 let said = |t: &Title| t.part.field.as_deref() == Some(name) || t.when.iter().any(|(w, _)| w == name);
-                if link != matches!(f.ty, Type::Ref(_)) || shown.titles.iter().any(said) {
+                // the link alone must say the key: the anchor of a record of a section has lost its dots and case
+                let lost = f.target_file.as_ref().and_then(|t| t.inside.as_ref()).is_some_and(|i| i.flow.is_none());
+                if link != matches!(f.ty, Type::Ref(_)) || lost || shown.titles.iter().any(said) {
                     return bad(name);
                 }
             }

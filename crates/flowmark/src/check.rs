@@ -321,12 +321,12 @@ impl Store {
                     continue;
                 };
                 let d = doc::split(e.titles(), &text);
-                for ((title, _), s) in e.titles().iter().zip(&d.sections) {
+                for (h, s) in e.titles().iter().zip(&d.sections) {
                     if !s.stray.is_empty() {
                         problems.push(problem(
                             "malformed",
                             &rel,
-                            &[("section", title.clone()), ("rule", "text_before_record".into())],
+                            &[("section", h.title.clone()), ("rule", "text_before_record".into())],
                         ));
                     }
                 }

@@ -123,18 +123,21 @@ impl Under {
         if have.is_empty() {
             return None;
         }
-        let line = |q: bool| {
+        let line = |q: &dyn Fn(&str) -> bool| {
             let one = |(p, _, v): &(&Part, &str, String)| {
-                format!("{}{}{}", p.before, if q { quoted(v) } else { v.clone() }, p.after)
+                format!("{}{}{}", p.before, if q(v) { quoted(v) } else { v.clone() }, p.after)
             };
             have.iter().map(one).collect::<Vec<_>>().join(SEP)
         };
-        let plain = line(false);
+        // a value that ends its part or its line by itself is quoted; all are, when the words still read as others
+        let breaks = |v: &str| {
+            v.is_empty() || v.trim() != v || v.starts_with('"') || v.contains(SEP) || v.contains(['\n', '\r'])
+        };
+        let plain = line(&breaks);
         let same = |r: Vec<(String, String)>| {
             r.len() == have.len() && r.iter().zip(&have).all(|((f, v), (_, g, w))| f == g && v == w)
         };
-        let reads = !plain.contains(['\n', '\r']) && self.read(&plain).is_some_and(same);
-        Some(if reads { plain } else { line(true) })
+        Some(if self.read(&plain).is_some_and(same) { plain } else { line(&|_| true) })
     }
 
     /// The values of a line, each with its field; `None` when a part of it is none of the pattern's.

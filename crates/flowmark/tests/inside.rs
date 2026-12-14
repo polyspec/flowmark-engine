@@ -1,4 +1,4 @@
-//! Records inside a document (design §4.4 `%% in`, §6.1): what a file holds, that every operation means the same
+//! Records inside a document (design §4.4 `%% in`, §6.1, §6.2): what a file holds, that every operation means the same
 //! wherever a record is kept, and that `migrate` moves between the layouts both ways without a change of meaning.
 
 mod common;
@@ -81,6 +81,15 @@ fn apart() -> String {
 
 fn inside() -> String {
     index(["in {card} section 질문", "in {card} section 결정", "in local/{card}.md section 이벤트"])
+}
+
+/// Questions and events in one flow, beside decisions in a section of the same document.
+fn flow() -> String {
+    index([
+        "in {card} flow 흐름\n        %% line 답 받음 · {pair} when state = answered\n        %% line 질문 · {pair}",
+        "in {card} section 결정",
+        "in {card} flow 흐름\n        %% line 일어난 일\n        %% under {by}",
+    ])
 }
 
 fn ask(st: &Store, card: &str, pair: &str, text: &str) -> String {
@@ -576,8 +585,9 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: std::env::var("INSIDE_CASES").ok().and_then(|n| n.parse().ok()).unwrap_or(120), ..Default::default() })]
     #[test]
     fn the_same_operations_mean_the_same_in_either_place(ops in prop::collection::vec(op(), 1..25)) {
+        for layout in [inside(), flow()] {
         let (a, far) = store_with(&apart());
-        let (b, near) = store_with(&inside());
+        let (b, near) = store_with(&layout);
         let (mut qs, mut evs) = ([vec![], vec![]], [vec![], vec![]]);
         for o in &ops {
             let (name, args) = call(o, &qs[1], &evs[1]);
@@ -598,7 +608,7 @@ proptest! {
                 }
                 // a file's text may hold less in another way: what files refuse is then taken back
                 (Err(Error::Invalid { rule: "not_representable", .. }), Ok(n)) => {
-                    let Some(k) = n["key"].as_str() else { return Ok(()) };
+                    let Some(k) = n["key"].as_str() else { break };
                     near.delete(args["entity"].as_str().unwrap(), k, &Patch::new()).unwrap();
                 }
                 (Err(x), Err(y)) => prop_assert_eq!(x.code(), y.code()),
@@ -613,11 +623,12 @@ proptest! {
         let moved = reopen(b.path(), &apart());
         if moved.migrate().is_ok() {
             prop_assert_eq!(all(&moved), rows.clone());
-            let back = reopen(b.path(), &inside());
+            let back = reopen(b.path(), &layout);
             back.migrate().unwrap();
             prop_assert_eq!(files(b.path()), first);
         }
         drop(a);
+        }
     }
 }
 
@@ -776,4 +787,193 @@ fn what_does_not_read_and_need_not_move_stays() {
     let before = files(root);
     assert!(matches!(Store::adopt(root, &versioned(2, &inside())), Err(Error::Migrate { .. })));
     assert_eq!(files(root), before);
+}
+
+const STORY: &str = r#"# board
+
+```mermaid
+erDiagram
+    card {
+        %% file cards/{id}.md
+        key id PK
+        text title "heading"
+        text result "optional, section 결과"
+    }
+    decision {
+        %% in {card} flow 흐름
+        %% line 검토 돌려보냄 · {title} when verdict = return
+        %% line 결정 · {title}
+        %% under {by} · {round}차 · [질문]({answers})에 대한 답
+        timekey id PK
+        enum verdict "optional, one of pass | return"
+        text title
+        text by
+        int round "optional"
+        text text "optional, body"
+        text left "optional, section 고르지 않은 것"
+    }
+    question {
+        %% in {card} flow 흐름
+        %% line 질문 · {title}
+        %% under {by}
+        timekey id PK
+        text title
+        text by
+        text text "optional, body"
+    }
+    card ||--o{ decision : card
+    card ||--o{ question : card
+    question |o--o{ decision : answers
+```
+"#;
+
+const TOLD: &str = r#"# 알림 끄기
+
+## 결과
+
+끌 수 있다.
+
+## 흐름
+
+### 질문 · 급한 알림은 보낼까요?
+<a id="20261214-090000.000000-aaaa"></a>
+리드
+
+놓치면 일이 멈춘다.
+
+### 결정 · 허가 알림만 남긴다
+<a id="20261214-090400.000000-bbbb"></a>
+사람 · [질문](#20261214-090000.000000-aaaa)에 대한 답
+
+#### 고르지 않은 것
+
+모두 끈다
+
+### 검토 돌려보냄 · 허가 알림까지 꺼진다
+<a id="20261214-094100.000000-cccc"></a>
+검토자 · 1차
+
+결정과 다르다.
+
+### 결정 · 다시 본다
+<a id="20261214-095600.000000-dddd"></a>
+"검토 · 자" · 2차
+
+- verdict: pass
+"#;
+
+/// A card's flow reads as a story, each record's values where they are read and nowhere else, and means what it would
+/// in files of their own.
+#[test]
+fn a_flow_is_one_story_of_several_entities() {
+    let (dir, st) = store_with(STORY);
+    let root = dir.path();
+    st.insert("card", Some("K"), fields(&[("title", s("알림 끄기")), ("result", s("끌 수 있다."))])).unwrap();
+    let (q, d1, d2, d3) = (
+        "20261214-090000.000000-aaaa",
+        "20261214-090400.000000-bbbb",
+        "20261214-094100.000000-cccc",
+        "20261214-095600.000000-dddd",
+    );
+    // a key of the engine's own making is the host's to give only by writing the file
+    fs::write(root.join("cards/K.md"), TOLD).unwrap();
+    assert_eq!(codes(&st), Vec::<String>::new());
+    let rows = all(&st);
+    let of = |e: &str, k: &str| rows[&(e.to_string(), k.to_string())].clone();
+    assert_eq!(
+        of("question", q),
+        fields(&[
+            ("card", s("K")),
+            ("title", s("급한 알림은 보낼까요?")),
+            ("by", s("리드")),
+            ("text", s("놓치면 일이 멈춘다."))
+        ])
+    );
+    assert_eq!(
+        of("decision", d1),
+        fields(&[
+            ("card", s("K")),
+            ("title", s("허가 알림만 남긴다")),
+            ("by", s("사람")),
+            ("answers", s(q)),
+            ("left", s("모두 끈다"))
+        ])
+    );
+    assert_eq!(
+        of("decision", d2),
+        fields(&[
+            ("card", s("K")),
+            ("title", s("허가 알림까지 꺼진다")),
+            ("verdict", s("return")),
+            ("by", s("검토자")),
+            ("round", Value::Int(1)),
+            ("text", s("결정과 다르다."))
+        ])
+    );
+    assert_eq!(
+        of("decision", d3),
+        fields(&[
+            ("card", s("K")),
+            ("title", s("다시 본다")),
+            ("verdict", s("pass")),
+            ("by", s("검토 · 자")),
+            ("round", Value::Int(2))
+        ])
+    );
+    // a write there and back leaves the same bytes
+    let to = |v: &str| Patch::from([("verdict".into(), Some(s(v)))]);
+    st.update("decision", d2, &to("pass"), &Patch::new()).unwrap();
+    assert!(read(root, "cards/K.md").contains("### 결정 · 허가 알림까지 꺼진다\n"));
+    st.update("decision", d2, &to("return"), &Patch::new()).unwrap();
+    assert_eq!(read(root, "cards/K.md"), TOLD);
+    assert!(matches!(st.delete("question", q, &Patch::new()), Err(Error::Referenced { .. })));
+    // to files and back: the same records, then the same bytes
+    let text =
+        STORY.lines().filter(|l| !l.contains("%% line") && !l.contains("%% under")).collect::<Vec<_>>().join("\n");
+    let mut parts = text.splitn(3, "in {card} flow 흐름");
+    let apart = format!(
+        "{}file {{card}}/decisions/{{id}}.md{}file {{card}}/questions/{{id}}.md{}",
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+        parts.next().unwrap()
+    );
+    st.migrate().unwrap();
+    assert_eq!(read(root, "cards/K.md"), TOLD);
+    let far = reopen(root, &apart);
+    far.migrate().unwrap();
+    assert_eq!(all(&far), rows);
+    let st = reopen(root, STORY);
+    st.migrate().unwrap();
+    assert_eq!(read(root, "cards/K.md"), TOLD);
+    // other words for the same records
+    let words = STORY.replace("line 결정 ·", "line 정함 ·");
+    let st = reopen(root, &words);
+    st.migrate().unwrap();
+    assert_eq!(read(root, "cards/K.md"), TOLD.replace("### 결정 ·", "### 정함 ·"));
+    assert_eq!(all(&st), rows);
+}
+
+/// What a person does to a flow by hand: entries out of order, a heading of their own, and a title that is none.
+#[test]
+fn a_flow_changed_by_hand_is_read_and_what_does_not_read_is_kept() {
+    let (dir, st) = store_with(STORY);
+    let root = dir.path();
+    st.insert("card", Some("K"), fields(&[("title", s("알림 끄기"))])).unwrap();
+    fs::write(root.join("cards/K.md"), TOLD).unwrap();
+    let rows = all(&st);
+    let parts: Vec<&str> = TOLD.split("\n### ").collect();
+    let moved = format!("{}\n### {}\n### {}\n### {}\n### {}", parts[0], parts[4], parts[2], parts[1], parts[3]);
+    fs::write(root.join("cards/K.md"), &moved).unwrap();
+    assert_eq!(all(&st), rows);
+    assert_eq!(codes(&st).len(), 1, "{:?}", codes(&st));
+    let own = TOLD.replace("놓치면 일이 멈춘다.", "놓치면\n\n### 결정 · 제목만 같은 글\n\n일이 멈춘다.");
+    fs::write(root.join("cards/K.md"), &own).unwrap();
+    assert_eq!(all(&st).len(), rows.len());
+    assert_eq!(codes(&st), Vec::<String>::new());
+    let none = TOLD.replace("### 질문 · 급한", "### 물음 · 급한");
+    fs::write(root.join("cards/K.md"), &none).unwrap();
+    assert!(codes(&st).iter().any(|c| c.contains("flow_line")), "{:?}", codes(&st));
+    let add = fields(&[("card", s("K")), ("title", s("나중")), ("by", s("리드"))]);
+    st.insert("decision", None, add).unwrap();
+    assert!(read(root, "cards/K.md").contains("### 물음 · 급한 알림은 보낼까요?\n<a id="));
 }
