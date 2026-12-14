@@ -18,6 +18,9 @@ use crate::record;
 use crate::schema::{Entity, KeyKind, Part, Place, Schema, Type, split_inside};
 use crate::value::{self, Fields, Value};
 
+/// How often an operation is run again because a document it read was changed meanwhile by an editor (§9).
+const REDO: u32 = 50;
+
 pub const PLAN: &str = "migrate.json";
 
 /// The file at the store root that lists the problems the engine could not settle (`write_problems`).
@@ -76,6 +79,9 @@ pub struct Store {
     /// During `apply`: each file the operations so far have written, with its text, or `None` when they removed it.
     /// Nothing of it is on the disk, and every read and check of the operations after sees it.
     staged: Mutex<Option<BTreeMap<String, Option<String>>>>,
+    /// Each document an operation read, as it first read it, while it holds the write lock: what it writes is made of
+    /// that, so a document that is another by then is not written over (§9).
+    read: Mutex<Option<HashMap<String, Option<String>>>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -240,6 +246,7 @@ impl Store {
             once: false,
             synced: AtomicBool::new(false),
             staged: Mutex::new(None),
+            read: Mutex::new(None),
         })
     }
 
@@ -306,8 +313,9 @@ impl Store {
         if text == self.schema_text { None } else { Schema::from_index(&text).ok() }
     }
 
-    /// Run `f` holding the write lock, after removing what a crashed writer left (§9).
-    pub(crate) fn locked<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    /// Run `f` holding the write lock, after removing what a crashed writer left (§9). The lock keeps other engines
+    /// out, not a person's editor: when a document changed since `f` read it, `f` is run again on what it is now.
+    pub(crate) fn locked<T>(&self, mut f: impl FnMut() -> Result<T>) -> Result<T> {
         // an operation of `apply` runs under the lock it holds
         if self.is_staged() {
             return f();
@@ -316,17 +324,26 @@ impl Store {
         let _lock = Lock::acquire(&self.root)?;
         self.not_migrating()?;
         fsio::clean_tmp(&self.root)?;
-        // a watched store's checks look up its cache: first every change before the lock reaches it, once per write
-        if let Some(c) = self.cache.as_deref() {
-            c.sync(&self.root)?;
-        }
         let hold = |v| *self.held.lock().unwrap_or_else(|p| p.into_inner()) = v;
-        hold(Some(HashMap::new()));
-        let out = f();
-        hold(None);
-        // the next read catches up again, so that it sees this write
-        self.synced.store(false, AtomicOrdering::SeqCst);
-        out
+        let read = |v| *self.read.lock().unwrap_or_else(|p| p.into_inner()) = v;
+        let mut left = REDO;
+        loop {
+            // a watched store's checks look up its cache: first every change before the lock reaches it, once per write
+            if let Some(c) = self.cache.as_deref() {
+                c.sync(&self.root)?;
+            }
+            hold(Some(HashMap::new()));
+            read(Some(HashMap::new()));
+            let out = f();
+            hold(None);
+            read(None);
+            // the next read catches up again, so that it sees this write
+            self.synced.store(false, AtomicOrdering::SeqCst);
+            match out {
+                Err(Error::Changed { .. }) if left > 0 => left -= 1,
+                out => return out,
+            }
+        }
     }
 
     fn is_staged(&self) -> bool {
@@ -334,8 +351,9 @@ impl Store {
     }
 
     /// Run the writes of `f` as one (§8): each is checked as it comes and sees those before it, and what they change,
-    /// one file, is written once at the end. An error leaves the store as it was.
-    pub fn apply<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    /// one file, is written once at the end. An error leaves the store as it was. `f` is run again when a person changed
+    /// the file meanwhile.
+    pub fn apply<T>(&self, mut f: impl FnMut() -> Result<T>) -> Result<T> {
         if self.is_staged() {
             return Err(Error::Argument { name: "apply".into(), rule: "nested" });
         }
@@ -355,10 +373,7 @@ impl Store {
                 return Err(Error::Argument { name: "ops".into(), rule: "one_document" });
             }
             for (rel, text) in changes {
-                match text {
-                    Some(t) => fsio::replace(&self.root, &self.root.join(&rel), t.as_bytes())?,
-                    None => self.remove_file(&rel)?,
-                }
+                self.put_file(&rel, text)?;
             }
             Ok(out)
         })
@@ -371,6 +386,14 @@ impl Store {
         {
             return Ok(t.clone());
         }
+        let text = self.disk_text(rel)?;
+        if let Some(read) = self.read.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+            read.entry(rel.to_string()).or_insert_with(|| text.clone());
+        }
+        Ok(text)
+    }
+
+    fn disk_text(&self, rel: &str) -> Result<Option<String>> {
         let p = self.root.join(rel);
         let bytes = match fs::read(&p) {
             Ok(b) => b,
@@ -383,6 +406,32 @@ impl Store {
             col: u.utf8_error().valid_up_to() + 1,
             rule: "utf8",
         })
+    }
+
+    /// Put a document in place of the one this operation read, or remove it (`None`): refused with `Changed`, with
+    /// nothing written, when it is not that one any more.
+    fn put_file(&self, rel: &str, text: Option<String>) -> Result<()> {
+        let read = self.read.lock().unwrap_or_else(|p| p.into_inner()).as_ref().and_then(|m| m.get(rel).cloned());
+        let p = self.root.join(rel);
+        let same = match (&text, &read) {
+            (Some(t), Some(Some(was))) => fsio::replace_same(&self.root, &p, t.as_bytes(), was.as_bytes())?,
+            (Some(t), Some(None)) => fsio::create_new(&self.root, &p, t.as_bytes())?,
+            (Some(t), None) => fsio::replace(&self.root, &p, t.as_bytes()).map(|()| true)?,
+            (None, _) => {
+                let same = read.is_none() || self.disk_text(rel).ok() == read;
+                if same {
+                    self.remove_file(rel)?;
+                }
+                same
+            }
+        };
+        if !same {
+            return Err(Error::Changed { path: rel.to_string() });
+        }
+        if let Some(m) = self.read.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+            m.insert(rel.to_string(), text);
+        }
+        Ok(())
     }
 
     fn remove_file(&self, rel: &str) -> Result<()> {
@@ -414,11 +463,9 @@ impl Store {
             }
             return Ok(self.stage(rel, text));
         }
-        let p = self.root.join(rel);
         match text {
-            Some(t) if new => fsio::create_new(&self.root, &p, t.as_bytes()),
-            Some(t) => fsio::replace(&self.root, &p, t.as_bytes()).map(|()| true),
-            None => self.remove_file(rel).map(|()| true),
+            Some(t) if new => fsio::create_new(&self.root, &self.root.join(rel), t.as_bytes()),
+            text => self.put_file(rel, text).map(|()| true),
         }
     }
 
@@ -1132,6 +1179,7 @@ impl Store {
             (KeyKind::Time | KeyKind::Slug, None) => {}
         }
         self.locked(|| {
+            let mut fields = fields.clone();
             let rank = e.fields.iter().find(|f| f.ty == Type::Rank);
             if let Some(r) = rank.filter(|r| !fields.contains_key(&r.name)) {
                 let last = self.with_index_now(e, |ix| ix.last_rank().map(str::to_string))?;
@@ -1704,5 +1752,77 @@ fn matches(v: Option<&Value>, p: &Pred) -> bool {
             lo.as_ref().is_none_or(|lo| cmp_value(v, lo) != Ordering::Less)
                 && hi.as_ref().is_none_or(|hi| cmp_value(v, hi) != Ordering::Greater)
         }),
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    const INDEX: &str = r#"# b
+
+```mermaid
+erDiagram
+    card {
+        %% file cards/{id}.md
+        key id PK
+        int n
+    }
+    decision {
+        %% in {card} section 결정
+        key id PK
+    }
+    card ||--o{ decision : card
+```
+"#;
+
+    /// A person saves into the document during every write of the engine, each time at another moment of it: every
+    /// save and every write is there at the end. Where two files cannot change places in one step (Windows), an
+    /// instant before the rename remains (§9).
+    #[test]
+    fn saves_by_hand_and_writes_of_the_engine_lose_nothing() {
+        const WRITES: usize = 200;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("index.md"), INDEX).unwrap();
+        let st = Store::open(dir.path()).unwrap();
+        st.insert("card", Some("K"), Fields::from([("n".into(), Value::Int(0))])).unwrap();
+        let path = dir.path().join("cards/K.md");
+        // the hand's own temporary file, on the same disk
+        let mine = tempfile::tempdir().unwrap();
+        let begun = AtomicUsize::new(0);
+        let saved = std::thread::scope(|sc| {
+            let hand = sc.spawn(|| {
+                let (mut saved, mut at) = (0, 0);
+                while at < WRITES {
+                    let now = begun.load(AtomicOrdering::SeqCst);
+                    if now == at {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    at = now;
+                    std::thread::sleep(std::time::Duration::from_micros((at as u64 * 397) % 9000));
+                    loop {
+                        let text = fs::read_to_string(&path).unwrap();
+                        let next = text.replacen(&format!("n: {saved}\n"), &format!("n: {}\n", saved + 1), 1);
+                        assert_ne!(next, text, "save {saved} is gone");
+                        if fsio::replace_same(mine.path(), &path, next.as_bytes(), text.as_bytes()).unwrap() {
+                            break;
+                        }
+                    }
+                    saved += 1;
+                }
+                saved
+            });
+            for i in 0..WRITES {
+                begun.store(i + 1, AtomicOrdering::SeqCst);
+                st.insert("decision", Some(&format!("D{i}")), Fields::from([("card".into(), Value::Str("K".into()))]))
+                    .unwrap();
+            }
+            hand.join().unwrap()
+        });
+        assert!(saved > WRITES as i64 / 2, "the hand came in between: {saved}");
+        assert_eq!(st.get("card", "K").unwrap().fields["n"], Value::Int(saved));
+        assert_eq!(st.count("decision", &[]).unwrap(), WRITES);
     }
 }

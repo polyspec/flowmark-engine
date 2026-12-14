@@ -217,14 +217,91 @@ fn rename_no_replace(_: &Path, _: &Path) -> io::Result<()> {
 pub fn replace(root: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
     make_parents(target)?;
     let tmp = write_temp(root, bytes)?;
-    if let Err(e) = fs::rename(&tmp, target) {
-        let _ = fs::remove_file(&tmp);
+    put(&tmp, target)
+}
+
+fn put(tmp: &Path, target: &Path) -> Result<()> {
+    if let Err(e) = fs::rename(tmp, target) {
+        let _ = fs::remove_file(tmp);
         return Err(Error::io(target, "rename", e));
     }
     if let Some(dir) = target.parent() {
         sync_dir(dir)?;
     }
     Ok(())
+}
+
+/// `replace`, when `target` still holds `was`; `Ok(false)` when it does not, and then it is left as it is.
+///
+/// The two files change places in one step, and what came out is looked at: a file saved between a look and a rename
+/// would go unseen. Where the file system cannot exchange, the look is right before the rename.
+pub fn replace_same(root: &Path, target: &Path, bytes: &[u8], was: &[u8]) -> Result<bool> {
+    let holds = |p: &Path, what: &[u8]| fs::read(p).is_ok_and(|b| b == what);
+    make_parents(target)?;
+    let tmp = write_temp(root, bytes)?;
+    let drop_tmp = || fs::remove_file(&tmp).map_err(|e| Error::io(&tmp, "remove", e));
+    if !holds(target, was) {
+        drop_tmp()?;
+        return Ok(false);
+    }
+    match exchange(&tmp, target) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => return put(&tmp, target).map(|()| true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            drop_tmp()?;
+            return Ok(false);
+        }
+        Err(e) => {
+            let _ = drop_tmp();
+            return Err(Error::io(target, "exchange", e));
+        }
+    }
+    let same = holds(&tmp, was);
+    if !same {
+        // what a person saved goes back; what comes out must be ours, or it is a later save, which stays
+        let back = || exchange(&tmp, target).map_err(|e| Error::io(target, "exchange", e));
+        back()?;
+        if !holds(&tmp, bytes) {
+            back()?;
+        }
+    }
+    drop_tmp()?;
+    if let Some(dir) = target.parent() {
+        sync_dir(dir)?;
+    }
+    Ok(same)
+}
+
+/// Let two files change places in one step. `Unsupported` where the file system cannot.
+#[cfg(target_vendor = "apple")]
+fn exchange(a: &Path, b: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let a = std::ffi::CString::new(a.as_os_str().as_bytes())?;
+    let b = std::ffi::CString::new(b.as_os_str().as_bytes())?;
+    // SAFETY: both are NUL-terminated paths that live across the call
+    if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) } == 0 {
+        return Ok(());
+    }
+    unsupported_as_such(io::Error::last_os_error())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn exchange(a: &Path, b: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let a = std::ffi::CString::new(a.as_os_str().as_bytes())?;
+    let b = std::ffi::CString::new(b.as_os_str().as_bytes())?;
+    // SAFETY: both are NUL-terminated paths that live across the call
+    let r =
+        unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_EXCHANGE as _) };
+    if r == 0 {
+        return Ok(());
+    }
+    unsupported_as_such(io::Error::last_os_error())
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+fn exchange(_: &Path, _: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// The path under `root` of `rel` (NFC, `/` separated) as the disk spells it: a name written in NFD (by a copy from

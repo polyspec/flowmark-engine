@@ -480,6 +480,7 @@ store.migrate()?;
 |---|---|---|
 | `not_found` | `entity`, `key` | 레코드가 없다 |
 | `conflict` | `key`, `field`, `expected`, `actual` | 저장된 값이 `expected`와 다르다 |
+| `changed` | `path` | 쓰는 동안 다른 프로그램이 문서를 계속 바꿨다. 아무것도 쓰지 않았다 |
 | `transition` | `key`, `from`, `to`, `allowed` | 간선이 없는 상태 변경 |
 | `invalid` | `key`, `field`, `rule` | 타입, 필수, 유일성, 상태 불변식 위반 |
 | `referenced` | `key`, `by` | 가리킴을 받는 레코드의 삭제 |
@@ -513,7 +514,7 @@ store.migrate()?;
 | 0 | 성공(`Unchanged` 포함) |
 | 2 | `argument` |
 | 3 | `not_found` |
-| 4 | `conflict` |
+| 4 | `conflict`, `changed` |
 | 5 | 규칙 거부: `transition`, `invalid`, `referenced`, `dangling`, `migrate` |
 | 6 | 저장소 결함: `malformed`, `schema` |
 | 7 | `locked` |
@@ -553,6 +554,7 @@ store.migrate()?;
 - **사람의 편집은 잠금을 잡지 않는다.**
   - 사람이 저장하는 시점이 엔진의 검사와 rename 사이에 끼면(임시 파일 쓰기와 fsync를 포함하는 짧은 창이다. 길이는 재지 않았다) 그 편집이 덮일 수 있다. 이 창은 없앨 수 없어서 명시해 둔다.
   - 그 밖의 경우에는 `expected` 검사와 필드 단위 patch가 덮어쓰기를 막는다.
+  - 잠금은 다른 엔진만 막고 편집기나 `git pull`은 막지 못한다. 그래서 동작은 처음 읽은 문서를 기억하고, 새 파일과 지금 파일을 한 번에 맞바꾼 뒤(macOS `RENAME_SWAP`, Linux `RENAME_EXCHANGE`) 밀려난 파일이 읽은 그대로인지 본다. 다르면 되돌려 놓고, 새 문서를 읽어 동작을 처음부터 다시 한다. 50번까지 해도 계속 바뀌면 아무것도 쓰지 않고 `changed`로 거절한다. 맞바꾸기가 없는 파일 시스템과 Windows, 그리고 문서를 지울 때는 바로 앞에서 확인한다. 확인과 교체 사이의 짧은 순간은 남는다.
 
 ## 10. 목록 비용과 색인
 

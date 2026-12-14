@@ -38,6 +38,10 @@ pub enum Error {
         expected: Option<Value>,
         actual: Option<Value>,
     },
+    /// A document kept being changed by another program while the engine wrote it (§9): nothing was written.
+    Changed {
+        path: String,
+    },
     Transition {
         key: String,
         field: String,
@@ -111,6 +115,7 @@ impl Error {
         match self {
             Error::NotFound { .. } => "not_found",
             Error::Conflict { .. } => "conflict",
+            Error::Changed { .. } => "changed",
             Error::Transition { .. } => "transition",
             Error::Invalid { .. } => "invalid",
             Error::Referenced { .. } => "referenced",
@@ -130,7 +135,7 @@ impl Error {
     pub fn exit_code(&self) -> i32 {
         match self {
             Error::NotFound { .. } => 3,
-            Error::Conflict { .. } => 4,
+            Error::Conflict { .. } | Error::Changed { .. } => 4,
             Error::Transition { .. }
             | Error::Invalid { .. }
             | Error::Referenced { .. }
@@ -156,6 +161,7 @@ impl Error {
             Error::Conflict { key, field, expected, actual } => {
                 json!({ "key": key, "field": field, "expected": opt(expected), "actual": opt(actual) })
             }
+            Error::Changed { path } => json!({ "path": path }),
             Error::Transition { key, field, from, to, allowed } => {
                 json!({ "key": key, "field": field, "from": from, "to": to, "allowed": allowed })
             }

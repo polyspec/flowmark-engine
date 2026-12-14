@@ -429,6 +429,49 @@ fn writers_of_one_document_at_once_lose_nothing() {
     assert_eq!(codes(&st), Vec::<String>::new());
 }
 
+/// A document changed by an editor after an operation read it and before it wrote: the operation is made again on it.
+#[test]
+fn a_document_changed_meanwhile_is_read_again() {
+    let (dir, st) = store_with(&inside());
+    let path = dir.path().join("cards/K.md");
+    st.insert("card", Some("K"), fields(&[("title", s("T")), ("goal", s("before"))])).unwrap();
+    let add = |key: &str| st.insert("decision", Some(key), fields(&[("card", s("K"))]));
+    let save = |from: &str, to: &str| fs::write(&path, fs::read_to_string(&path).unwrap().replace(from, to)).unwrap();
+    let goal = || st.get("card", "K").unwrap().fields.get("goal").cloned();
+    let mut runs = 0;
+    st.apply(|| {
+        runs += 1;
+        add("A")?;
+        if runs == 1 {
+            save("before", "by hand");
+        }
+        add("B")
+    })
+    .unwrap();
+    assert_eq!((runs, goal(), st.count("decision", &[]).unwrap()), (2, Some(s("by hand")), 2));
+    // deleted meanwhile: there is nothing to write into, and it is not brought back
+    let gone = st.apply(|| {
+        add("C")?;
+        if path.exists() {
+            fs::remove_file(&path).unwrap();
+        }
+        Ok(())
+    });
+    assert!(matches!(gone, Err(Error::At { .. } | Error::Dangling { .. } | Error::Changed { .. })), "{gone:?}");
+    assert!(!path.exists());
+    // one that never rests is given up, with nothing written
+    st.insert("card", Some("K"), fields(&[("title", s("T")), ("goal", s("n0"))])).unwrap();
+    let mut n = 0;
+    let never = st.apply(|| {
+        add("D")?;
+        save(&format!("n{n}\n"), &format!("n{}\n", n + 1));
+        n += 1;
+        Ok(())
+    });
+    assert!(matches!(&never, Err(Error::Changed { path }) if path == "cards/K.md"), "{never:?}");
+    assert_eq!((goal(), st.count("decision", &[]).unwrap()), (Some(s(&format!("n{n}"))), 0));
+}
+
 /// Lines that a writer could take for structure, and plain ones.
 fn line() -> impl Strategy<Value = String> {
     prop_oneof![
