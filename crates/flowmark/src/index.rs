@@ -993,6 +993,9 @@ pub struct Cache {
 /// be notified.) Watchman places its cookies the same way. A name that starts with a dot is no record (§3).
 const COOKIE: &str = ".flowmark-cookie-";
 
+/// How long a cookie is waited for. It comes in about 11 ms (measured, APFS).
+const SILENT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// `p` is a cookie of `Cache::sync` in `root`.
 fn is_cookie(root: &Path, p: &Path) -> bool {
     p.parent() == Some(root) && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(COOKIE))
@@ -1060,17 +1063,27 @@ impl Cache {
 
     /// Make every change made before this call known to the cache: write a cookie file and wait for its
     /// notification. A notification stream delivers in order, so the cookie's arrival means every earlier change
-    /// has arrived (the cookie of watchman). A loss of events, which a full read settles, also ends the wait. There
-    /// is no time limit: the cookie's notification is the event, and an error of the stream is reported as a loss.
+    /// has arrived (the cookie of watchman). A loss of events, which a full read settles, also ends the wait.
+    ///
+    /// The notification may never come (the folder is removed or moved away under the wait, or the OS drops it
+    /// without a word), and no event says so. After `SILENT` that is taken as the loss it is: the next read checks
+    /// every file by stat, so the answer is right either way, only slower. A store that is gone is an error.
     pub fn sync(&self, root: &Path) -> Result<()> {
         let n = self.cookie.fetch_add(1, Ordering::Relaxed);
         let p = root.join(format!("{COOKIE}{}-{n}", std::process::id()));
         let d = self.dirty.lock().unwrap_or_else(|p| p.into_inner());
         fs::write(&p, b"").map_err(|err| Error::io(&p, "write", err))?;
-        let mut d = self.noted.wait_while(d, |d| !d.all && !d.cookies.contains(&p)).unwrap_or_else(|p| p.into_inner());
+        let (mut d, silent) = self
+            .noted
+            .wait_timeout_while(d, SILENT, |d| !d.all && !d.cookies.contains(&p))
+            .unwrap_or_else(|p| p.into_inner());
+        d.all |= silent.timed_out();
         d.cookies.remove(&p);
         drop(d);
         let _ = fs::remove_file(&p);
+        if silent.timed_out() {
+            fs::metadata(root).map_err(|err| Error::io(root, "read_dir", err))?;
+        }
         Ok(())
     }
 
@@ -1375,4 +1388,32 @@ pub fn current(root: &Path, e: &Entity, cache: Option<&Cache>) -> Result<EntityI
         let _ = save(root, e, &ix);
     }
     Ok(ix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A notification that never comes does not hold the caller: everything is read again, and a store that is gone
+    /// is an error.
+    #[test]
+    fn a_silent_stream_ends_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        // a cache that no watch feeds
+        let cache = Cache::new(dir.path());
+        cache.sync(dir.path()).unwrap();
+        assert!(cache.dirty.lock().unwrap().all);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0, "no cookie is left");
+        let root = dir.path().join("store");
+        fs::create_dir(&root).unwrap();
+        let cache = Cache::new(&root);
+        std::thread::scope(|sc| {
+            let waiting = sc.spawn(|| cache.sync(&root));
+            while fs::read_dir(&root).unwrap().count() == 0 {
+                std::thread::yield_now();
+            }
+            fs::remove_dir_all(&root).unwrap();
+            assert!(matches!(waiting.join().unwrap(), Err(Error::Io { .. })));
+        });
+    }
 }

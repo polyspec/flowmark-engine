@@ -1790,39 +1790,39 @@ erDiagram
         let path = dir.path().join("cards/K.md");
         // the hand's own temporary file, on the same disk
         let mine = tempfile::tempdir().unwrap();
-        let begun = AtomicUsize::new(0);
-        let saved = std::thread::scope(|sc| {
-            let hand = sc.spawn(|| {
-                let (mut saved, mut at) = (0, 0);
-                while at < WRITES {
-                    let now = begun.load(AtomicOrdering::SeqCst);
-                    if now == at {
-                        std::thread::yield_now();
-                        continue;
-                    }
-                    at = now;
-                    std::thread::sleep(std::time::Duration::from_micros((at as u64 * 397) % 9000));
+        // the writes begun, and the saves made: one save to a write, and no write begins before the save of the last
+        let (begun, saved) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let reached = |of: &AtomicUsize, n: usize| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while of.load(AtomicOrdering::SeqCst) < n {
+                assert!(std::time::Instant::now() < end, "the other side ended before {n}");
+                std::thread::yield_now();
+            }
+        };
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                for n in 0..WRITES {
+                    reached(&begun, n + 1);
+                    std::thread::sleep(std::time::Duration::from_micros((n as u64 * 397) % 9000));
                     loop {
                         let text = fs::read_to_string(&path).unwrap();
-                        let next = text.replacen(&format!("n: {saved}\n"), &format!("n: {}\n", saved + 1), 1);
-                        assert_ne!(next, text, "save {saved} is gone");
+                        let next = text.replacen(&format!("n: {n}\n"), &format!("n: {}\n", n + 1), 1);
+                        assert_ne!(next, text, "save {n} is gone");
                         if fsio::replace_same(mine.path(), &path, next.as_bytes(), text.as_bytes()).unwrap() {
                             break;
                         }
                     }
-                    saved += 1;
+                    saved.store(n + 1, AtomicOrdering::SeqCst);
                 }
-                saved
             });
             for i in 0..WRITES {
+                reached(&saved, i);
                 begun.store(i + 1, AtomicOrdering::SeqCst);
                 st.insert("decision", Some(&format!("D{i}")), Fields::from([("card".into(), Value::Str("K".into()))]))
                     .unwrap();
             }
-            hand.join().unwrap()
         });
-        assert!(saved > WRITES as i64 / 2, "the hand came in between: {saved}");
-        assert_eq!(st.get("card", "K").unwrap().fields["n"], Value::Int(saved));
+        assert_eq!(st.get("card", "K").unwrap().fields["n"], Value::Int(WRITES as i64));
         assert_eq!(st.count("decision", &[]).unwrap(), WRITES);
     }
 }
