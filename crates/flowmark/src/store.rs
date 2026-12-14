@@ -1756,7 +1756,6 @@ fn matches(v: Option<&Value>, p: &Pred) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
 
     const INDEX: &str = r#"# b
 
@@ -1776,9 +1775,12 @@ erDiagram
 "#;
 
     /// A person saves into the document during every write of the engine, each time at another moment of it: every
-    /// save and every write is there at the end.
+    /// save and every write is there at the end. Not on Windows, where two files cannot change places in one step and
+    /// an instant before the rename remains (§9).
+    #[cfg(not(windows))]
     #[test]
     fn saves_by_hand_and_writes_of_the_engine_lose_nothing() {
+        use std::sync::atomic::AtomicUsize;
         const WRITES: usize = 200;
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("index.md"), INDEX).unwrap();
@@ -1858,8 +1860,11 @@ erDiagram
                 };
                 (hand.join().unwrap(), deleted)
             });
-            assert_ne!(saved, deleted, "{key}: saved {saved}, deleted {deleted}");
-            assert_eq!(fs::read_to_string(&path).ok(), saved.then_some(next), "{key}");
+            let left = fs::read_to_string(&path).ok();
+            assert!(!saved || left.as_ref() == Some(&next), "{key}: the save is gone");
+            assert!(saved || (deleted && left.is_none()), "{key}: saved {saved}, deleted {deleted}");
+            // where the hand cannot look and put in one step, it may put its file after the delete
+            assert!(cfg!(windows) || saved != deleted, "{key}: both were told they won");
             wait = (wait + if saved { 7_000 } else { -5_000 }).max(0);
             saves += u32::from(saved);
             deletes += u32::from(deleted);
