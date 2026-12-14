@@ -3,6 +3,22 @@
 Each release is a tag `vX.Y.Z` equal to the workspace version; its notes are its section here, followed by the
 board's timings on each platform (see README, CI and releases).
 
+## 0.0.2
+
+What a person saves is kept, whatever the engine does at that moment.
+
+- A document saved by an editor, or changed by `git pull`, while the engine writes or deletes it is no longer lost: the
+  engine looks at the file it displaces, puts it back when it is not the one it read, and makes its change again on what
+  is there now. A document that never rests is refused as `changed`, with nothing written. A program other than the
+  engine may, on Windows and at a removal, find no file for an instant.
+- A change notification that never comes no longer holds a watched store forever: after two seconds every file is
+  checked, and a store whose folder is gone is an error.
+- Records can be kept inside their owner's document (`%% in {card} section T`), or in one beside it: many small records
+  in one file that reads as a document. `migrate` moves between the two layouts, both ways.
+- `apply` makes several changes to one document as one write, or none.
+- A store's schema may say its version (`%% version N`). A host gives its schema when it opens a store: records are
+  moved to a higher version, and a lower one is refused (`schema_version`) with nothing written.
+
 ## 0.0.1
 
 The first release.
