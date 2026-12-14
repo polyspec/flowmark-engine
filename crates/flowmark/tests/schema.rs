@@ -353,3 +353,90 @@ fn readme_examples_parse() {
     assert_eq!(flowmark::record::emit(task, "tasks/T1.md", &fields), record);
     assert!(flowmark::value::validate(&schema, task, &fields).is_empty());
 }
+
+/// A card's flow: decisions and events under one title, each with its own patterns.
+fn flow(decision: &str, event: &str) -> String {
+    format!(
+        r#"erDiagram
+    card {{
+        %% file cards/{{id}}.md
+        key id PK
+        text title "heading"
+    }}
+    decision {{
+        %% in {{card}} {decision}
+        timekey id PK
+        enum verdict "optional, one of pass | return"
+        text title
+        text by
+        text to "optional"
+        int round "optional"
+        text[] files
+        text text "optional, body"
+    }}
+    event {{
+        %% in {{card}} {event}
+        timekey id PK
+        text title
+        text by
+    }}
+    card ||--o{{ decision : card
+    card ||--o{{ event : card
+    decision |o--o{{ decision : answers
+"#
+    )
+}
+
+#[test]
+fn the_records_of_a_flow_say_how_they_read() {
+    let code = |d: &str, e: &str| match Schema::from_er(&flow(d, e), 1) {
+        Err(e) => e.rule.code(),
+        Ok(_) => "read",
+    };
+    let d = "flow 흐름\n%% line 돌려보냄 · {title} when verdict = return\n%% line 결정 · {title}\n%% under {by} · [앞]({answers})에 대한 답 · {round}차";
+    let e = "flow 흐름\n%% line 메모 · {title}\n%% under {by}";
+    assert_eq!(code(d, e), "read");
+    assert_eq!(code(d, "section 이벤트"), "read");
+    assert_eq!(code(d, "section 흐름"), "section_twice");
+    assert_eq!(code("section 흐름", e), "section_twice");
+    assert_eq!(
+        code("flow 흐름\n%% line 결정 · {title}\n%% line 끝", e),
+        "flow_line",
+        "only the last is of all the rest"
+    );
+    for (d, e, why) in [
+        ("flow 흐름", e, "no title"),
+        (d, "flow 흐름\n%% line 결정 · 뜻 · {title}", "two entities' titles that one text reads as"),
+        (d, "section 이벤트\n%% line 메모 · {title}", "a line where there is no flow"),
+        ("flow 흐름\n%% line 결정 · {title} when verdict = return", e, "a record with no title"),
+        ("flow 흐름\n%% line 가 when verdict = no\n%% line 결정 · {title}", e, "a value that is none"),
+        ("flow 흐름\n%% line 가 when by = a\n%% line 결정 · {title}", e, "a field whose values are not known"),
+        ("flow 흐름\n%% line 결정 · {to}", e, "a title that may be absent"),
+        ("flow 흐름\n%% line 결정 · {text}", e, "the body"),
+        ("flow 흐름\n%% line 결정 · {nope}", e, "no field"),
+        ("flow 흐름\n%% line 결정 · {title}\n%% under {title}", e, "a value in two places"),
+        ("flow 흐름\n%% line 결정 · {title}\n%% under {files}", e, "a list"),
+        ("flow 흐름\n%% line 결정 · {title}\n%% under {answers}", e, "a reference that is no link"),
+        ("flow 흐름\n%% line 결정 · {title}\n%% under [a]({by})", e, "a link that is no reference"),
+        ("flow 흐름\n%% line 결정 · {title}\n%% under {card}", e, "the owner, which is the document's"),
+        ("flow 흐름\n%% line 결정 · {title}\n%% under {to} · {by}", e, "a part that may be absent, read as the next"),
+        ("flow 흐름\n%% line 결정 · {title}\n%% under {by}\n%% under {by}", e, "two lines under"),
+    ] {
+        assert_eq!(code(d, e), "flow_line", "{why}");
+    }
+    assert_eq!(
+        Schema::from_er(
+            &flow(d, e).replacen(
+                "timekey id PK\n        text title\n        text by\n    }",
+                "key id PK\n        text title\n        text by\n    }",
+                1
+            ),
+            1
+        )
+        .unwrap_err()
+        .rule
+        .code(),
+        "flow_line",
+        "a key that is not of time"
+    );
+}

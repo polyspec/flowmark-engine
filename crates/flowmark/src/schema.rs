@@ -6,6 +6,7 @@
 //! `tools/schema.py` is the reference this module was ported from for the erDiagram part; the state diagram,
 //! `required in` and `Machine` are new here and are tested in `tests/schema.rs`.
 
+use crate::flow::{Title, Under};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
@@ -83,6 +84,9 @@ pub enum Rule {
     UniquePlaced,
     /// A `default` that does not read as a value of its field.
     Default,
+    /// A `%% line` or `%% under` that does not say how its records read: a pattern of another form, a field it
+    /// cannot hold, two that some text could be read as, or none where the records need one (§6.2).
+    FlowLine,
 }
 
 impl Rule {
@@ -130,6 +134,7 @@ impl Rule {
             StateRename => "state_rename",
             UniquePlaced => "unique_placed",
             Default => "default",
+            FlowLine => "flow_line",
         }
     }
 }
@@ -238,9 +243,18 @@ pub struct Inside {
     pub beside: Option<Box<Template>>,
     /// Every section of records the document holds, in declaration order, each with the kind of its keys.
     pub titles: Vec<(String, KeyKind)>,
+    /// For a record of a flow (`%% in {owner} flow T`, §6.2), whose section other entities share: how it reads.
+    pub flow: Option<Shown>,
     /// The other templates of the document's folder, when the document is the owner's own.
     before: Vec<Template>,
     after: Vec<Template>,
+}
+
+/// How a record of a flow reads (§6.2): its title, the first whose `when` holds, and the line under it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Shown {
+    pub titles: Vec<Title>,
+    pub under: Option<Under>,
 }
 
 /// The path of a record inside a document: the document's path, `#`, and the record's key. No key and no template
@@ -595,6 +609,7 @@ impl Schema {
             machines.push(parse_state(body, line)?);
         }
         bind(&mut entities, &machines)?;
+        check_flows(&entities)?;
         Ok(Schema { entities, machines, version: version_of(body, line)? })
     }
 
@@ -602,6 +617,7 @@ impl Schema {
     pub fn from_er(text: &str, first_line: usize) -> Result<Schema, SchemaError> {
         let mut entities = parse_er(text, first_line)?;
         bind(&mut entities, &[])?;
+        check_flows(&entities)?;
         Ok(Schema { entities, machines: Vec::new(), version: version_of(text, first_line)? })
     }
 }
@@ -761,6 +777,24 @@ fn parse_er(text: &str, first_line: usize) -> Result<Vec<Entity>, SchemaError> {
                 }
                 (_, Some(rest)) if file.is_none() => {
                     *file = Some(parse_inside(rest.trim_start(), n, col)?);
+                }
+                _ if t.starts_with("line ") || t.starts_with("under ") => {
+                    let Some(shown) = file.as_mut().and_then(|f| f.inside.as_mut()).and_then(|i| i.flow.as_mut())
+                    else {
+                        return err(n, col, Rule::FlowLine, s);
+                    };
+                    let read = if let Some(p) = t.strip_prefix("line ") {
+                        Title::parse(p.trim()).map(|x| shown.titles.push(x))
+                    } else {
+                        let one = shown.under.is_none();
+                        t.strip_prefix("under ")
+                            .filter(|_| one)
+                            .and_then(|p| Under::parse(p.trim()))
+                            .map(|x| shown.under = Some(x))
+                    };
+                    if read.is_none() {
+                        return err(n, col, Rule::FlowLine, s);
+                    }
                 }
                 _ => return err(n, col, Rule::FileLine, s),
             }
@@ -1038,7 +1072,12 @@ fn place_inside(entities: &mut [Entity]) -> Result<(), SchemaError> {
         let row = (i.section.clone(), e.key_kind);
         match held.iter_mut().find(|(k, _)| *k == d) {
             Some((_, titles)) if titles.iter().any(|(t, _)| *t == i.section) => {
-                return err(e.line, 1, Rule::SectionTwice, i.section.as_str());
+                // the records of a flow are of several entities, all of them its own
+                let others = entities.iter().take_while(|o| o.line != e.line).filter(|o| doc(o).as_ref() == Some(&d));
+                let mut same = others.filter_map(|o| o.file.inside.as_ref()).filter(|o| o.section == i.section);
+                if i.flow.is_none() || same.any(|o| o.flow.is_none()) {
+                    return err(e.line, 1, Rule::SectionTwice, i.section.as_str());
+                }
             }
             Some((_, titles)) => titles.push(row),
             None => held.push((d, vec![row])),
@@ -1050,6 +1089,70 @@ fn place_inside(entities: &mut [Entity]) -> Result<(), SchemaError> {
         match &mut e.file.inside {
             Some(i) => i.titles = titles,
             None => e.holds = titles,
+        }
+    }
+    Ok(())
+}
+
+/// Every record of a flow has one title and reads back from it (§6.2). Its key is a `timekey`: a flow is in the order
+/// of time, and its records are of several entities, whose keys must not meet.
+fn check_flows(entities: &[Entity]) -> Result<(), SchemaError> {
+    let mut all: Vec<(String, Option<String>, &str, &Title)> = Vec::new();
+    for e in entities {
+        let Some((i, shown)) = e.file.inside.as_ref().and_then(|i| Some((i, i.flow.as_ref()?))) else { continue };
+        let bad = |what: &str| err(e.line, 1, Rule::FlowLine, what);
+        if e.key_kind != KeyKind::Time {
+            return bad(&e.key_name);
+        }
+        // a value that stands in a line of the document: one, and not the owner's key, which is the document's
+        let field = |name: &str| {
+            e.field(name).filter(|f| {
+                !f.list && matches!(f.place, Place::Front | Place::Heading) && e.file.owner() != Some(f.name.as_str())
+            })
+        };
+        // the last title is of every record the others leave, and only the last
+        let last = shown.titles.len().checked_sub(1);
+        if last.is_none() {
+            return bad(&e.name);
+        }
+        for (n, t) in shown.titles.iter().enumerate() {
+            if t.when.is_empty() != (Some(n) == last) {
+                return bad(&t.part.before);
+            }
+            if let Some(f) = &t.part.field
+                && field(f).is_none_or(|f| f.optional || matches!(f.ty, Type::Ref(_)))
+            {
+                return bad(f);
+            }
+            for (name, v) in &t.when {
+                let ok = field(name).is_some_and(|f| matches!(&f.ty, Type::Enum(vs) if vs.contains(v)));
+                if !ok {
+                    return bad(name);
+                }
+            }
+        }
+        if let Some(u) = &shown.under {
+            for p in &u.0 {
+                let name = p.field.as_deref().unwrap_or_default();
+                let Some(f) = field(name) else { return bad(name) };
+                // a reference is a link, and only a reference is
+                let link = p.before.starts_with('[') && p.before.ends_with("](") && p.after.starts_with(')');
+                let said = |t: &Title| t.part.field.as_deref() == Some(name) || t.when.iter().any(|(w, _)| w == name);
+                if link != matches!(f.ty, Type::Ref(_)) || shown.titles.iter().any(said) {
+                    return bad(name);
+                }
+            }
+            if let Some(p) = u.ambiguous(&|name| field(name).is_some_and(|f| f.optional)) {
+                return bad(p.field.as_deref().unwrap_or_default());
+            }
+        }
+        let beside = i.beside.as_ref().map(|b| b.raw.clone());
+        for t in &shown.titles {
+            let here = (owner_entity(e).unwrap_or_default(), beside.clone(), i.section.as_str());
+            if all.iter().any(|(o, b, s, x)| (o, b, *s) == (&here.0, &here.1, here.2) && x.clashes(t)) {
+                return bad(&t.part.before);
+            }
+            all.push((here.0, here.1, here.2, t));
         }
     }
     Ok(())
@@ -1170,10 +1273,16 @@ fn parse_template(raw: &str, n: usize, col: usize) -> Result<Template, SchemaErr
     Ok(Template { raw: raw.to_string(), parts, under: None, inside: None })
 }
 
-/// `{owner} section <title>` or `<folder>/…{owner}.md section <title>` (§4.4).
+/// `{owner} section <title>` or `<folder>/…{owner}.md section <title>` (§4.4); `flow` for `section` when entities share
+/// it (§6.2).
 fn parse_inside(raw: &str, n: usize, col: usize) -> Result<Template, SchemaError> {
     let bad = || err(n, col, Rule::FileLine, raw);
-    let Some((place, title)) = raw.split_once(" section ") else { return bad() };
+    let Some((place, rest)) = raw.split_once(' ') else { return bad() };
+    let (title, flow) = match (rest.strip_prefix("section "), rest.strip_prefix("flow ")) {
+        (Some(t), _) => (t, None),
+        (_, Some(t)) => (t, Some(Shown::default())),
+        _ => return bad(),
+    };
     if title.is_empty() || title.trim() != title || place.contains(char::is_whitespace) {
         return bad();
     }
@@ -1194,6 +1303,7 @@ fn parse_inside(raw: &str, n: usize, col: usize) -> Result<Template, SchemaError
             section: title.to_string(),
             beside,
             titles: Vec::new(),
+            flow,
             before: Vec::new(),
             after: Vec::new(),
         }),
