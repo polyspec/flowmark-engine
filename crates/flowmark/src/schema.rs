@@ -1148,14 +1148,16 @@ fn check_flows(entities: &[Entity]) -> Result<(), SchemaError> {
                 let Some(f) = field(name) else { return bad(name) };
                 // a reference is a link, and only a reference is
                 let link = p.before.starts_with('[') && p.before.ends_with("](") && p.after.starts_with(')');
-                let said = |t: &Title| t.part.field.as_deref() == Some(name) || t.when.iter().any(|(w, _)| w == name);
+                let said = |t: &Title| t.part.field.as_deref() == Some(name);
                 // the link alone must say the key: the anchor of a record of a section has lost its dots and case
                 let lost = f.target_file.as_ref().and_then(|t| t.inside.as_ref()).is_some_and(|i| i.flow.is_none());
                 if link != matches!(f.ty, Type::Ref(_)) || lost || shown.titles.iter().any(said) {
                     return bad(name);
                 }
             }
-            if let Some(p) = u.ambiguous(&|name| field(name).is_some_and(|f| f.optional)) {
+            // what a title says already is left out of the line under it
+            let told = |name: &str| shown.titles.iter().any(|t| t.when.iter().any(|(w, _)| w == name));
+            if let Some(p) = u.ambiguous(&|name| told(name) || field(name).is_some_and(|f| f.optional)) {
                 return bad(p.field.as_deref().unwrap_or_default());
             }
         }

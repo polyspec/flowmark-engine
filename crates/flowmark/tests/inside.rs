@@ -803,8 +803,9 @@ erDiagram
         %% in {card} flow 흐름
         %% line 검토 돌려보냄 · {title} when verdict = return
         %% line 결정 · {title}
-        %% under {by} · {round}차 · [질문]({answers})에 대한 답
+        %% under {by} · {round}차 · 판정 {verdict} · [질문]({answers})에 대한 답
         %% words by person = 사람 | reviewer = 검토자
+        %% words verdict pass = 통과 | return = 돌려보냄
         timekey id PK
         enum verdict "optional, one of pass | return"
         text title
@@ -858,9 +859,7 @@ const TOLD: &str = r#"# 알림 끄기
 
 ### 결정 · 다시 본다
 <a id="20261214-095600.000000-dddd"></a>
-"검토 · 자" · 2차
-
-- verdict: pass
+"검토 · 자" · 2차 · 판정 통과
 "#;
 
 /// A card's flow reads as a story, each record's values where they are read and nowhere else, and means what it would

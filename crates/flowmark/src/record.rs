@@ -433,9 +433,9 @@ fn emit_shown<'a>(
         told.extend(t.part.field.as_deref().into_iter().chain(t.when.iter().map(|w| w.0.as_str())));
     }
     let mut out = format!("### {head}\n{}", doc::mark(split_inside(path).1.unwrap_or_default()));
-    if let Some(u) = &shown.under
-        && let Some(l) = u.emit(&get, &shown.words)
-    {
+    let untold = |name: &str| if told.contains(&name) { None } else { get(name) };
+    let under = shown.under.as_ref().and_then(|u| Some((u, u.emit(&untold, &shown.words)?)));
+    if let Some((u, l)) = under {
         out.push('\n');
         out.push_str(&l);
         told.extend(u.0.iter().filter_map(|p| p.field.as_deref()));

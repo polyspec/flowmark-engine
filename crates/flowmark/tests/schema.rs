@@ -417,7 +417,7 @@ fn the_records_of_a_flow_say_how_they_read() {
         ("flow 흐름\n%% line 결정 · {title} when verdict = return", e, "a record with no title"),
         ("flow 흐름\n%% line 가 when verdict = no\n%% line 결정 · {title}", e, "a value that is none"),
         ("flow 흐름\n%% line 가 when by = a\n%% line 결정 · {title}", e, "a field whose values are not known"),
-        ("flow 흐름\n%% line 결정 · {to}", e, "a title that may be absent"),
+        ("flow 흐름\n%% line {to}", e, "a title that may be absent"),
         ("flow 흐름\n%% line 결정 · {text}", e, "the body"),
         ("flow 흐름\n%% line 결정 · {nope}", e, "no field"),
         ("flow 흐름\n%% line 결정 · {title}\n%% under {title}", e, "a value in two places"),

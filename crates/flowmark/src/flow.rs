@@ -111,16 +111,27 @@ impl Title {
         Some(Title { part, when: when.into_iter().map(|(f, v)| (f.into(), v.into())).collect() })
     }
 
-    /// Whether some text reads as both titles.
-    pub fn clashes(&self, other: &Title) -> bool {
-        let takes = |a: &Part, b: &Part| a.field.is_some() && b.before.starts_with(&a.before);
-        self.part.before == other.part.before || takes(&self.part, &other.part) || takes(&other.part, &self.part)
+    /// What is left of the title of a record that has no value for it: its words before ` · `. `None` when there are
+    /// none, and then the record must have the value.
+    pub fn bare(&self) -> Option<&str> {
+        match self.part.field {
+            None => Some(&self.part.before),
+            Some(_) => self.part.before.strip_suffix(SEP).filter(|b| !b.is_empty()),
+        }
     }
 
-    /// The title of `v`, the value of its field; `None` when the pattern has one and it is not given.
+    /// Whether some text reads as both titles.
+    pub fn clashes(&self, other: &Title) -> bool {
+        let takes = |a: &Title, b: &Title| {
+            let reads = |t: &str| a.part.field.is_some() && t.starts_with(&a.part.before);
+            reads(&b.part.before) || b.bare().is_some_and(|t| reads(t) || a.bare() == Some(t))
+        };
+        self.part.before == other.part.before || takes(self, other) || takes(other, self)
+    }
+
+    /// The title of `v`, the value of its field; `None` when the pattern needs one and it is not given.
     pub fn emit(&self, v: Option<&str>, words: &Words) -> Option<String> {
-        let Some(field) = &self.part.field else { return Some(self.part.before.clone()) };
-        let v = v?;
+        let (Some(field), Some(v)) = (&self.part.field, v) else { return self.bare().map(str::to_string) };
         let (w, literal) = words.say(field, v);
         let plain = format!("{}{w}", self.part.before);
         let reads = !literal && !w.contains(['\n', '\r']) && self.read(&plain, words) == Some(Some(v.to_string()));
@@ -129,7 +140,10 @@ impl Title {
 
     /// Whether `s` is this title, and the value it holds.
     pub fn read(&self, s: &str, words: &Words) -> Option<Option<String>> {
-        let Some(field) = &self.part.field else { return (s == self.part.before).then_some(None) };
+        if self.bare() == Some(s) {
+            return Some(None);
+        }
+        let field = self.part.field.as_ref()?;
         value(s.strip_prefix(&self.part.before)?, "", None).map(|(v, q, _)| Some(words.hear(field, v, q)))
     }
 }
@@ -304,7 +318,11 @@ mod tests {
         assert!(t("결정 · {title}").clashes(&t("결정 · 취소 · {title}")));
         assert!(t("결정 · {title}").clashes(&t("결정 · 끝")));
         assert!(t("완료").clashes(&t("완료")));
-        assert!(!t("완료").clashes(&t("완료 · {title}")));
+        assert!(t("완료").clashes(&t("완료 · {title}")), "a title without its value");
+        assert!(!t("완료").clashes(&t("완료함 · {title}")));
+        assert_eq!(t("완료 · {title}").emit(None, &Words::default()).as_deref(), Some("완료"));
+        assert_eq!(t("완료 · {title}").read("완료", &Words::default()), Some(None));
+        assert_eq!(t("{title}").emit(None, &Words::default()), None);
         let all = |_: &str| true;
         assert!(Under::parse("{a} · {b}").unwrap().ambiguous(&all).is_some());
         assert!(Under::parse("{a}차 · {b}").unwrap().ambiguous(&all).is_none());
