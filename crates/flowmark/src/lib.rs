@@ -5,6 +5,7 @@ pub mod api;
 pub mod check;
 pub mod doc;
 pub mod error;
+pub mod flow;
 pub mod fsio;
 pub mod index;
 pub mod key;
